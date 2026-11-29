@@ -2,6 +2,7 @@
 # which stopped at iteration 34.1k when one GPU failed (2026-11-27). It resumes from the poniente checkpoint
 # -30000.pt (same save_name, copied to output/Gait3D/Baseline3D/...) on 8 GPUs (A100 or B200): same global batch
 # (32 x 4 = 128 sequences, now 16 per GPU). Changes: dataset_root DATASET_ROOT, evaluator batch_size 8 (number of GPUs).
+# save_iter 5000: run as a chain of 2 h QOS-short jobs (job_SwinGait3D_Gait3D_OpenPair_v2a_short.sh).
 # Launch with a job script and picasso/run_experiments.sh (never sbatch --export).
 # SwinGait-3D + Triplet + CE + open-pair loss v2.a (lambda = 0.5) on Gait3D (poniente, 4 x RTX 3090).
 # v2.a = genuine-scale relative margin + hardest 25 % intruder tail + nearest gallery among templates and known
@@ -96,7 +97,7 @@ trainer_cfg:
   log_iter: 100
   restore_ckpt_strict: true
   restore_hint: 0
-  save_iter: 10000
+  save_iter: 5000 # QOS short: chained 2 h jobs, each resumes from the last checkpoint
   save_name: SwinGait3D_Su2024_Gait3D_OpenPair_v2a
   sync_BN: true
   total_iter: 60000
