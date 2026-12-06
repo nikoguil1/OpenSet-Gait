@@ -217,6 +217,57 @@ def evaluate_indoor_dataset(data, dataset, metric='euc', cross_view_gallery=Fals
             feature, label, seq_type, view, dataset, metric)
 
 
+# open-set probe sets: condition -> (type substrings to include, type substrings to exclude)
+SUSTECH1K_PROBES = {'Normal': (['01-nm'], []), 'Bag': (['bg'], []), 'Clothing': (['cl'], []), 'Carrying': (['cr'], []),
+                    'Umbrella': (['ub'], []), 'Uniform': (['uf'], []), 'Occlusion': (['oc'], []), 'Night': (['nt'], []),
+                    'Overall': (['01', '02', '03', '04'], []),
+                    # every probe but the night ones (any type with 'nt', e.g. 01-cr-nt): the 58 night subjects give the
+                    # non-mated probes closest to the gallery and set the FPIR threshold of every condition they enter
+                    'OverallNoNight': (['01', '02', '03', '04'], ['nt'])}
+
+
+def evaluate_SUSTech1K(data, dataset, metric='euc', save_name=None, openset_cfg=None):
+    """SUSTech1K: official closed-set Rank-1 + open-set protocol per probe condition.
+
+    Closed set: single_view_gallery_evaluation unchanged (00-nm gallery, per view pair, identical views excluded).
+    Open set (openset.SU2024_CFG, as Gait3D): one mean template per subject over all its 00-nm sequences (every view);
+    the same 50 fixed sets of 21.5 % non-mated subjects (openset.SU2024_SPLITS['SUSTech1K']) are removed from the
+    gallery for every condition; the probes of each condition (same substring match as the official protocol,
+    every view) are scored separately, plus 'Overall' (every 01-04 probe) and 'OverallNoNight' (Overall without the
+    '*nt*' probes, same gallery). Result keys su2024[_cos]_<condition>.
+    """
+    msg_mgr = get_msg_mgr()
+    results = evaluate_indoor_dataset(data, dataset, metric)  # official closed-set Rank-1
+
+    os_cfg = {**openset.DEFAULT_CFG, 'su2024_similarity': ['euc'], **(openset_cfg or {})}
+    features = np.asarray(data['embeddings'], np.float32)
+    labels, types = np.asarray(data['labels']), np.asarray(data['types'])
+    gallery_mask = np.char.find(types, '00-nm') >= 0
+    su_sets = openset.load_su2024_splits(dataset, os_cfg['su2024_splits'])
+    msg_mgr.log_info(f'===Open-set (SUSTech1K)=== gallery 00-nm: {gallery_mask.sum()} sequences, '
+                     f'{len(np.unique(labels[gallery_mask]))} subjects; non-mated sets: '
+                     + (f'{len(su_sets)} fixed' if su_sets is not None else 'random'))
+    dist_fn = lambda x, y, m: cuda_dist(np.asarray(x, np.float32), np.asarray(y, np.float32), m).cpu().numpy()
+    os_results = {}
+    for cond, (keys, excluded) in SUSTECH1K_PROBES.items():
+        probe_mask = np.any([np.char.find(types, k) >= 0 for k in keys], axis=0) & ~gallery_mask
+        for k in excluded:
+            probe_mask &= np.char.find(types, k) < 0
+        for sim in os_cfg['su2024_similarity']:
+            res = openset.run_su2024(features[probe_mask], features[gallery_mask], labels[probe_mask],
+                                     labels[gallery_mask], dist_fn, similarity=sim, localscore_k=0,
+                                     cfg={'unknown_sets': su_sets})
+            os_results.update({f'{name}_{cond}': r for name, r in res.items()})
+        msg_mgr.log_info(f'{cond}: {probe_mask.sum()} probes, {len(np.unique(labels[probe_mask]))} subjects')
+    for line in openset.format_summary(os_results):
+        msg_mgr.log_info(line)
+    results.update(openset.to_scalars(os_results))
+    path = openset.save_results(os_results, dataset, save_name or 'model', os_cfg['output_dir'], metric=metric,
+                                features=features, labels=labels, types=types, views=np.asarray(data['views']))
+    msg_mgr.log_info(f'Open-set results saved to {os.path.abspath(path)}')
+    return results
+
+
 def evaluate_real_scene(data, dataset, metric='euc'):
     msg_mgr = get_msg_mgr()
     feature, label, seq_type = data['embeddings'], data['labels'], data['types']

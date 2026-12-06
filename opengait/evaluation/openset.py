@@ -58,7 +58,9 @@ SU2024_CFG = {
 SU2024_SPLITS = {'Gait3D': 'datasets/Gait3D/su2024_nonmated_ids.json',
                  # GREW: Su's file lists the 1288 MATED subjects (confirmed by the authors, 2026-11-25);
                  # the json stores the complement as nonmated_ids (78.5 % non-mated, gallery 01 / probe 02)
-                 'GREW': 'datasets/GREW/su2024_nonmated_ids.json'}
+                 'GREW': 'datasets/GREW/su2024_nonmated_ids.json',
+                 # SUSTech1K: Su et al. released no sets; ours, same 21.5 % as Gait3D (50 x 172 of the 800 test IDs)
+                 'SUSTech1K': 'datasets/SUSTech1K/su2024_nonmated_ids.json'}
 
 
 def make_splits(probe_lbls, unknown_ratio, n_splits, seed):

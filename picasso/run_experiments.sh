@@ -6,7 +6,7 @@
 # NEVER use sbatch --export on picasso: jobs submitted with it are cancelled by the system 1-2 s after starting
 # (no log), and since 2026-11-20 the sbatch wrapper rejects it. For another config / dataset / phase, write a
 # small job script in ~/fscratch/OpenSetGait/jobs with its own #SBATCH lines (they override the ones below) and
-#   export DATASET=GREW                                    # Gait3D | GREW
+#   export DATASET=GREW                                    # Gait3D | GREW | SUSTech1K
 #   export CFG_FILE=configs/...yaml                        # relative to the repository root
 #   export PHASE=test                                      # optional (default train)
 #   bash $HOME/OpenSetGait/picasso/run_experiments.sh
@@ -37,12 +37,14 @@ echo "NODELIST=${SLURM_NODELIST}  JOB=${SLURM_JOB_ID}  $(date '+%F %T')"
 CODE_DIR="$HOME/OpenSetGait"
 CFG_FILE="${CFG_FILE:-configs/swingait/SwinGait3D_Su2024_Gait3D_OpenSetLoss_GenNorm_picasso.yaml}"  # relative to CODE_DIR
 PHASE="${PHASE:-train}"
-DATASET="${DATASET:-Gait3D}"         # Gait3D | GREW (selects the archive below)
+DATASET="${DATASET:-Gait3D}"         # Gait3D | GREW | SUSTech1K (selects the archive below)
 case "$DATASET" in
     Gait3D) DATASET_TAR="$HOME/fscratch/dataset/Gait3D/Gait3D-sils-64-44-pkl.tar.gz"
             DATASET_NFILES=25309 ;;  # files in the extracted dataset (extraction check)
     GREW)   DATASET_TAR="$HOME/fscratch/dataset/GREW/GREW-pkl.tar.gz"
             DATASET_NFILES=126887 ;;
+    SUSTech1K) DATASET_TAR="$HOME/fscratch/dataset/SUSTech1K/SUSTech1K-sils-pkl.tar.gz"
+            DATASET_NFILES=25239 ;;  # only 06-*-Camera-Sils_aligned.pkl (one pkl per sequence: no data_in_use)
     *)      echo "Unknown DATASET=$DATASET"; exit 1 ;;
 esac
 export PYTHONUSERBASE="$HOME/fscratch/pyenv/pytorch-2.10.0"
