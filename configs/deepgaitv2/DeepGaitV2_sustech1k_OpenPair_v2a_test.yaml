@@ -1,0 +1,121 @@
+# Test in siroco of DeepGaitV2 + OpenPair v2.a on SUSTech1K (trained on picasso, job 3927693, checkpoint copied to
+# output/SUSTech1K/DeepGaitV2/DeepGaitV2_OpenPair_v2a/checkpoints/). Same as DeepGaitV2_sustech1k_OpenPair_v2a.yaml
+# except eval_func evaluate_SUSTech1K (official closed-set R1 + open-set per condition, as DeepGaitV2_sustech1k_OpenGait_test.yaml).
+# DeepGaitV2-P3D + Triplet + CE + open-pair loss v2.a (lambda = 0.5) on SUSTech1K silhouettes.
+# Identical to the OpenGait baseline configs/deepgaitv2/DeepGaitV2_sustech1k.yaml (official weights
+# DeepGaitV2_30_DA-50000.pt: TripletSampler 8 x 8, 10 frames, lr 0.1, 50k iterations) plus the OpenPairLoss of
+# configs/gaitbase/GaitBase_Su2024_Gait3D_OpenPair_v2a.yaml:
+#  - scale_reference: genuine (idea 1, relative margin) + tail_frac 0.25 (idea 2)  -> v2
+#  - nm_sequences: true (idea 3a, individual known sequences as nearest-gallery candidates) -> v2.a
+# The batch is kept at 8 identities x 8 sequences (as the baseline), so each of the 4 folds has 2 non-mated
+# identities (16 probes, tail of 4) and 6 known identities (6 templates of 4 sequences + 24 mated probes).
+# The batch is global (split over the GPUs, sync BN), so the number of GPUs does not change the optimisation.
+data_cfg:
+  dataset_name: SUSTech1K
+  dataset_root: /exports/nas-gait/Datasets/SUSTech1K/SUSTech1K-Released-pkl
+  dataset_partition: ./datasets/SUSTech1K/SUSTech1K.json
+  num_workers: 4
+  data_in_use: [false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false] # 06-*-Camera-Sils_aligned.pkl
+  remove_no_gallery: false # Remove probe if no gallery for it
+  test_dataset_name: SUSTech1K
+
+evaluator_cfg:
+  enable_float16: true
+  restore_ckpt_strict: true
+  restore_hint: 50000
+  save_name: DeepGaitV2_OpenPair_v2a
+  eval_func: evaluate_SUSTech1K
+  sampler:
+    batch_shuffle: false
+    batch_size: 4
+    sample_type: all_ordered
+    frames_all_limit: 720 # limit the number of sampled frames to prevent out of memory
+  metric: euc
+  transform:
+    - type: BaseSilCuttingTransform
+
+loss_cfg:
+  - loss_term_weight: 1.0
+    margin: 0.2
+    type: TripletLoss
+    log_prefix: triplet
+  - loss_term_weight: 1.0
+    scale: 16
+    type: CrossEntropyLoss
+    log_prefix: softmax
+    log_accuracy: true
+  # open-pair loss v2.a (lambda = 0.5), same hyperparameters as GaitBase / SwinGait3D v2.a
+  - loss_term_weight: 0.5
+    type: OpenPairLoss
+    num_folds: 4
+    margin: 0.2 # same Euclidean space and margin as the triplet
+    reduction: nonzero
+    scale_reference: genuine # idea 1: relative margin, scale invariant
+    scale_detach: false
+    tail_frac: 0.25 # idea 2: hardest 25 % of the intruders of each fold
+    nm_sequences: true # idea 3a: nearest gallery item among templates + individual known sequences
+    log_prefix: open_set
+
+model_cfg:
+  model: DeepGaitV2
+  Backbone:
+    mode: p3d
+    in_channels: 1
+    layers:
+      - 1
+      - 1
+      - 1
+      - 1
+    channels:
+      - 64
+      - 128
+      - 256
+      - 512
+  SeparateBNNecks:
+    class_num: 250
+  open_set_loss: true # feed embed_1 to the loss with log_prefix 'open_set'
+
+optimizer_cfg:
+  lr: 0.1
+  momentum: 0.9
+  solver: SGD
+  weight_decay: 0.0005
+
+scheduler_cfg:
+  gamma: 0.1
+  milestones: # Learning Rate Reduction at each milestones
+    - 20000
+    - 30000
+    - 40000
+  scheduler: MultiStepLR
+
+trainer_cfg:
+  enable_float16: true # half_percesion float for memory reduction and speedup
+  fix_BN: false
+  with_test: true
+  log_iter: 100
+  restore_ckpt_strict: true
+  restore_hint: 0
+  save_iter: 10000
+  save_name: DeepGaitV2_OpenPair_v2a
+  sync_BN: true
+  total_iter: 50000
+  sampler:
+    batch_shuffle: true
+    batch_size:
+      - 8 # TripletSampler, batch_size[0] indicates Number of Identity
+      - 8 #                 batch_size[1] indicates Samples sequqnce for each Identity
+    frames_num_fixed: 10 # fixed frames number for training
+    frames_skip_num: 4
+    sample_type: fixed_ordered
+    type: TripletSampler
+  transform:
+    - type: Compose
+      trf_cfg:
+        - type: RandomPerspective
+          prob: 0.2
+        - type: BaseSilCuttingTransform
+        - type: RandomHorizontalFlip
+          prob: 0.2
+        - type: RandomRotate
+          prob: 0.2

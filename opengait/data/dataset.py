@@ -77,6 +77,9 @@ class DataSet(tordata.Dataset):
             data_in_use = data_config['data_in_use']  # [n], true or false
         except:
             data_in_use = None
+        # Sequence types (substrings of the type folder, e.g. 'nt' for the SUSTech1K night sequences) dropped from the
+        # training set only; the identities are kept with their other sequences and the test set is unchanged.
+        exclude_types = (data_config.get('train_exclude_types') or []) if training else []
 
         with open(data_config['dataset_partition'], "rb") as f:
             partition = json.load(f)
@@ -106,10 +109,15 @@ class DataSet(tordata.Dataset):
             msg_mgr.log_info("-------- Test Pid List --------")
             log_pid_list(test_set)
 
+        n_excluded = [0]
+
         def get_seqs_info_list(label_set):
             seqs_info_list = []
             for lab in label_set:
                 for typ in sorted(os.listdir(osp.join(dataset_root, lab))):
+                    if any(ex in typ for ex in exclude_types):
+                        n_excluded[0] += 1
+                        continue
                     for vie in sorted(os.listdir(osp.join(dataset_root, lab, typ))):
                         seq_info = [lab, typ, vie]
                         seq_path = osp.join(dataset_root, *seq_info)
@@ -128,3 +136,6 @@ class DataSet(tordata.Dataset):
 
         self.seqs_info = get_seqs_info_list(
             train_set) if training else get_seqs_info_list(test_set)
+        if exclude_types:
+            msg_mgr.log_info('train_exclude_types %s: %d type folders dropped, %d sequences kept'
+                             % (exclude_types, n_excluded[0], len(self.seqs_info)))
