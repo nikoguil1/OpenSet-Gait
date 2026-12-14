@@ -1,0 +1,112 @@
+# HiPo-Gait (DeepGaitV2) on SUSTech1K ViTPose limb heatmaps, trained from scratch with the released recipe
+# (Adam 1e-3, 80k, milestones 30/50/70k, Triplet + CE, 30 frames) but batch 16 x 8 and OpenRatioLoss (lambda 0.5,
+# margin 0.1, tail 0.25, nm_sequences), i.e. variant A of the DeepGaitV2 open-ratio study on pose. picasso,
+# DATASET=SUSTech1K_pose, 4 A100 (evaluator batch_size = 4).
+data_cfg:
+  dataset_name: SUSTech1K
+  dataset_root: DATASET_ROOT # set by picasso/run_experiments.sh
+  dataset_partition: ./datasets/SUSTech1K/SUSTech1K.json
+  num_workers: 4
+  remove_no_gallery: false
+  test_dataset_name: SUSTech1K
+
+evaluator_cfg:
+  enable_float16: true
+  restore_ckpt_strict: true
+  restore_hint: 80000
+  save_name: HiPoGaitDeepGaitV2_OpenRatio_B16x8
+  eval_func: evaluate_SUSTech1K # closed-set R1 + open-set per condition every 10k
+  sampler:
+    batch_shuffle: false
+    batch_size: 4 # number of GPUs
+    sample_type: all_ordered
+    frames_all_limit: 720
+  metric: euc
+  transform:
+    - divsor: 1.0
+      type: BaseSilCuttingTransform
+
+loss_cfg:
+  - loss_term_weight: 1.0
+    margin: 0.2
+    type: TripletLoss
+    log_prefix: triplet
+  - loss_term_weight: 1.0
+    scale: 16
+    type: CrossEntropyLoss
+    log_prefix: softmax
+    log_accuracy: true
+    label_smooth: true
+  # open-ratio loss (second-best log-ratio, opengait/modeling/losses/open_ratio.py), lambda = 0.5, as DeepGaitV2 variant A
+  - loss_term_weight: 0.5
+    type: OpenRatioLoss
+    num_folds: 4
+    margin: 0.1
+    reduction: nonzero
+    tail_frac: 0.25
+    nm_sequences: true
+    detach_second: false
+    log_prefix: open_set
+
+model_cfg:
+  model: HiPoGaitDeepGaitV2
+  class_num: 250
+  aggregation_method: LAF
+  Backbone:
+    mode: p3d
+    layers:
+      - 1
+      - 1
+      - 1
+      - 1
+    channels:
+      - 64
+      - 128
+      - 256
+      - 512
+  SeparateBNNecks:
+    class_num: 250
+  open_set_loss: true # feed embed_1 to the loss with log_prefix 'open_set'
+
+optimizer_cfg:
+  lr: 1.0e-3
+  solver: Adam
+  weight_decay: 5.0e-4
+
+scheduler_cfg:
+  gamma: 0.1
+  milestones:
+    - 30000
+    - 50000
+    - 70000
+  scheduler: MultiStepLR
+
+trainer_cfg:
+  enable_float16: true
+  fix_BN: false
+  log_iter: 100
+  with_test: true
+  restore_ckpt_strict: true
+  restore_hint: 0
+  save_iter: 10000
+  save_name: HiPoGaitDeepGaitV2_OpenRatio_B16x8
+  sync_BN: true
+  total_iter: 80000
+  sampler:
+    batch_shuffle: true
+    batch_size:
+      - 16 # TripletSampler: P identities
+      - 8 # K sequences per identity
+    frames_num_fixed: 30
+    frames_skip_num: 0
+    sample_type: fixed_ordered
+    type: TripletSampler
+  transform:
+    - type: Compose
+      trf_cfg:
+        - type: BaseSilCuttingTransform
+          divsor: 1.0
+        - type: RandomHorizontalFlip
+          prob: 0.2
+        - type: RandomRotate
+          prob: 0.2
