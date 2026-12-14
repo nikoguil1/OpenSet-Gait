@@ -54,6 +54,8 @@ class DeepGaitV2(BaseModel):
         self.inference_use_emb2 = model_cfg['use_emb2'] if 'use_emb2' in model_cfg else False
         # feed the embeddings to an OpenSetLoss with log_prefix 'open_set' (Su et al., ECCV 2024)
         self.open_set_loss = model_cfg.get('open_set_loss', False)
+        # log_prefixes that receive those embeddings (several open-set losses on the same features, e.g. OpenPair + OpenRatio)
+        self.open_set_keys = model_cfg.get('open_set_keys', ['open_set'])
         # gradient checkpointing of layer0, layer1 and each block of layer2-4 (training only)
         self.use_checkpoint = model_cfg['Backbone'].get('use_checkpoint', False)
 
@@ -168,6 +170,7 @@ class DeepGaitV2(BaseModel):
             }
         }
         if self.open_set_loss:
-            retval['training_feat']['open_set'] = {'embeddings': embed, 'labels': labs}
+            for key in self.open_set_keys:
+                retval['training_feat'][key] = {'embeddings': embed, 'labels': labs}
 
         return retval
