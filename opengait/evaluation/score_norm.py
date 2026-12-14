@@ -13,6 +13,12 @@ Methods:
   topk<K>      (d_ij - mean d_i[2..K+1]) / std d_i[2..K+1]  (cohort = K nearest after the best one)
   second_best  d_ij - min_{j' != j} d_ij'            (best minus second best for the rank-1 identity;
                                                       a ratio-test / cohort normalisation, not a loss margin)
+  ratio        d_ij / min_{j' != j} d_ij'            (Lowe's ratio test d1/d2: scale invariant)
+  sb_meannorm  second_best / mean_j d_i              (difference in units of the probe's mean distance)
+  scale_med    d_ij / median_j d_i                   (global probe scale only; no competitor term)
+  scale_k<K>   d_ij / mean d_i[2..K+1]               (local scale: the K nearest enrolled templates after the best)
+  hyb<a>       d_ij * (d_ij / min_{j' != j} d_ij')^a (distance x ratio^a: a=0 -> raw ordering, a->inf -> ratio;
+                                                      keeps the absolute distance that ratio drops)
 
 Usage (from the repo root, venv active):
   python opengait/evaluation/score_norm.py <dataset> <save_name> <methods,comma> <out.pkl> [conditions,comma]
@@ -39,10 +45,21 @@ def normalise(d, keep, method):
     if method.startswith('topk'):
         srt = np.sort(dk, 1)[:, 1:int(method[4:]) + 1]
         return (d - srt.mean(1, keepdims=True)) / srt.std(1, keepdims=True)
-    if method == 'second_best':
+    if method == 'scale_med':
+        return d / np.median(dk, 1, keepdims=True)
+    if method.startswith('scale_k'):
+        return d / np.sort(dk, 1)[:, 1:int(method[7:]) + 1].mean(1, keepdims=True)
+    if method in ('second_best', 'ratio', 'sb_meannorm') or method.startswith('hyb'):
         srt = np.sort(dk, 1)
         best, second = srt[:, :1], srt[:, 1:2]
-        return d - np.where(d <= best, second, best)  # minus the min over the OTHER enrolled templates
+        other_min = np.where(d <= best, second, best)  # min over the OTHER enrolled templates
+        if method == 'second_best':
+            return d - other_min
+        if method == 'ratio':
+            return d / other_min
+        if method.startswith('hyb'):
+            return d * (d / other_min) ** float(method[3:])
+        return (d - other_min) / dk.mean(1, keepdims=True)
     raise ValueError(method)
 
 
