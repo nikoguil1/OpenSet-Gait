@@ -35,7 +35,8 @@ def initialization(cfgs, training):
 
     msg_mgr.log_info(engine_cfg)
 
-    seed = torch.distributed.get_rank()
+    # Optional base seed (engine cfg 'seed', default 0 = original behaviour) for seed-variance runs.
+    seed = engine_cfg.get('seed', 0) + torch.distributed.get_rank()
     init_seeds(seed)
 
 
