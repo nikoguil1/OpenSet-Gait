@@ -342,8 +342,14 @@ class BaseModel(MetaModel, nn.Module):
             self.msg_mgr.log_warning(
                 "Find the loss sum less than 1e-9 but the training process will continue!")
 
+        # optional gradient clipping (trainer_cfg.clip_grad_norm, off when absent); logs the pre-clip norm as grad_norm
+        clip = self.engine_cfg.get('clip_grad_norm', None)
         if self.engine_cfg['enable_float16']:
             self.Scaler.scale(loss_sum).backward()
+            if clip:
+                self.Scaler.unscale_(self.optimizer)
+                self.last_grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                    [p for p in self.parameters() if p.requires_grad], clip))
             self.Scaler.step(self.optimizer)
             scale = self.Scaler.get_scale()
             self.Scaler.update()
@@ -355,6 +361,9 @@ class BaseModel(MetaModel, nn.Module):
                 return False
         else:
             loss_sum.backward()
+            if clip:
+                self.last_grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                    [p for p in self.parameters() if p.requires_grad], clip))
             self.optimizer.step()
 
         self.iteration += 1
@@ -418,6 +427,8 @@ class BaseModel(MetaModel, nn.Module):
             if not ok:
                 continue
 
+            if getattr(model, 'last_grad_norm', None) is not None:
+                loss_info['scalar/grad_norm'] = model.last_grad_norm
             visual_summary.update(loss_info)
             visual_summary['scalar/learning_rate'] = model.optimizer.param_groups[0]['lr']
 

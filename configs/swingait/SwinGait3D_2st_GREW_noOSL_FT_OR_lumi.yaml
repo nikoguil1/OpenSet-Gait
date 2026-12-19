@@ -1,0 +1,118 @@
+# Fine-tuning (OR) of the noOSL base model, lumi: SwinGait-3D 2-stage (OpenGait B1442_C2, from DeepGaitV2) on GREW; base = SwinGait3D_B1442_C2_GREW (200k, AdamW: cosine 3e-4 -> 1e-6 over 150k, then 1e-6 constant).
+# WARNING (2026-12-20): this recipe DIVERGED on GREW (loss spike at 3.5k-4.7k; FT-OR/OP collapse to ~3 % R1): lr 1.5e-4 is ~150x the
+# base's final lr. Stable alternatives (lr 1.5e-5 / 5e-5 + warmup): SwinGait3D_2st_GREW_noOSL_FT_OP_smoke{,2}_lumi.yaml (no gain over the base).
+# 20k iterations, lr 1.5e-4 -> x0.1 at 5k -> x0.1 at 8k (steps as the DeepGaitV2 SUSTech1K FT), optimizer/scheduler reset,
+# test at 10k and 20k. Loss: Triplet + CE + OpenRatio (lambda 0.5).
+# Generated from swingait/SwinGait3D_B1442_C2_GREW_OpenPair_v2a_picasso.yaml (same data, sampler, model and transforms).
+data_cfg:
+  dataset_name: GREW
+  dataset_root: DATASET_ROOT # set by lumi/run_lumi.sh (node /tmp)
+  dataset_partition: ./datasets/GREW/GREW_local_test.json
+  num_workers: 4
+  remove_no_gallery: false # Remove probe if no gallery for it
+  test_dataset_name: GREW
+
+evaluator_cfg:
+  enable_float16: true
+  restore_ckpt_strict: true
+  restore_hint: 20000
+  save_name: SwinGait3D_2st_GREW_noOSL_FT_OR
+  sampler:
+    batch_shuffle: false
+    batch_size: 8 # number of GPUs
+    sample_type: all_ordered # all indicates whole sequence used to test, while ordered means input sequence by its natural order; Other options:   fixed_unordered
+    frames_all_limit: 720 # limit the number of sampled frames to prevent out of memory
+  eval_func: evaluate_GREW
+  metric: euc # cos
+  transform:
+    - type: BaseSilCuttingTransform
+
+loss_cfg:
+  - loss_term_weight: 1.0
+    margin: 0.2
+    type: TripletLoss
+    log_prefix: triplet
+  - loss_term_weight: 1.0
+    scale: 16
+    type: CrossEntropyLoss
+    log_prefix: softmax
+    log_accuracy: true
+  # open-ratio loss (log d1/d2 hinge, opengait/modeling/losses/open_ratio.py), lambda = 0.5, same settings as SUSTech1K
+  - loss_term_weight: 0.5
+    type: OpenRatioLoss
+    num_folds: 4
+    margin: 0.1 # relative (log-ratio)
+    reduction: nonzero
+    tail_frac: 0.25 # hardest 25 % of the intruders of each fold
+    nm_sequences: true # per-identity min over the template and its individual sequences in the batch
+    detach_second: false
+    log_prefix: open_set
+model_cfg:
+  model: SwinGait
+  open_set_loss: true # adds the 'open_set' training feature (triplet embeddings)
+  use_checkpoint: true # gradient checkpointing: 16 seqs/GPU fit in an A100-40GB (~15 GB)
+  Backbone:
+    mode: p3d
+    in_channels: 1
+    layers:
+      - 1
+      - 4
+      - 4
+      - 2
+    channels:
+      - 64
+      - 128
+  bin_num: 
+    - 15
+  SeparateBNNecks:
+    in_channels: 256
+    class_num: 20000
+    parts_num: 16
+
+optimizer_cfg:
+  lr: 1.5e-4
+  solver: AdamW
+  weight_decay: 0.02
+
+scheduler_cfg:
+  gamma: 0.1
+  milestones: # FT steps, as the DeepGaitV2 SUSTech1K FT (10k checkpoint = same recipe)
+    - 5000
+    - 8000
+  scheduler: MultiStepLR
+
+trainer_cfg:
+  optimizer_reset: true
+  scheduler_reset: true
+  enable_float16: true # half_percesion float for memory reduction and speedup
+  fix_BN: false
+  log_iter: 100
+  with_test: true # test at 10k and 20k
+  restore_ckpt_strict: true
+  restore_hint: ./pretrained/SwinGait3D_B1442_C2_GREW-200000.pt # noOSL base model
+  save_iter: 10000
+  save_name: SwinGait3D_2st_GREW_noOSL_FT_OR
+  sync_BN: true
+  T_max_iter: -1 # disables SwinGait.adjust_learning_rate (cosine override); MultiStepLR alone sets the lr
+  total_iter: 20000
+  sampler:
+    batch_shuffle: true
+    batch_size:
+      - 32 # TripletSampler, batch_size[0] indicates Number of Identity
+      - 4 #                 batch_size[1] indicates Samples sequqnce for each Identity
+    frames_num_fixed: 30 # fixed frames number for training
+    frames_skip_num: 4
+    sample_type: fixed_ordered # fixed control input frames number, unordered for controlling order of input tensor; Other options: unfixed_ordered or all_ordered
+    type: TripletSampler
+  transform:
+    - type: Compose
+      trf_cfg:
+        - type: RandomPerspective
+          prob: 0.2
+        - type: BaseSilCuttingTransform
+        - type: RandomHorizontalFlip
+          prob: 0.2
+        - type: RandomRotate
+          prob: 0.2
+
+

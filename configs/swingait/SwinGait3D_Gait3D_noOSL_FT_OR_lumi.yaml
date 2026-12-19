@@ -1,0 +1,118 @@
+# Fine-tuning (OR) of the noOSL base model, lumi: SwinGait-3D 1-stage (Su 2024) on Gait3D; base = SwinGait3D_Su2024 (60k, AdamW 3e-4 cosine).
+# 20k iterations, lr 1.5e-4 -> x0.1 at 5k -> x0.1 at 8k (steps as the DeepGaitV2 SUSTech1K FT), optimizer/scheduler reset,
+# test at 10k and 20k. Loss: Triplet + CE + OpenRatio (lambda 0.5).
+# Generated from swingait/SwinGait3D_Su2024_Gait3D_OpenPair_v2a_picasso.yaml (same data, sampler, model and transforms).
+data_cfg:
+  dataset_name: Gait3D
+  dataset_root: DATASET_ROOT # set by lumi/run_lumi.sh (node /tmp)
+  dataset_partition: ./datasets/Gait3D/Gait3D.json
+  num_workers: 4
+  remove_no_gallery: false # Remove probe if no gallery for it
+  test_dataset_name: Gait3D
+
+evaluator_cfg:
+  enable_float16: true
+  restore_ckpt_strict: true
+  restore_hint: 20000
+  save_name: SwinGait3D_Gait3D_noOSL_FT_OR
+  eval_func: evaluate_Gait3D
+  sampler:
+    batch_shuffle: false
+    batch_size: 8 # number of GPUs
+    sample_type: all_ordered # all indicates whole sequence used to test, while ordered means input sequence by its natural order; Other options:   fixed_unordered
+    frames_all_limit: 720 # limit the number of sampled frames to prevent out of memory
+  metric: euc # cos
+  transform:
+    - type: BaseSilTransform
+
+loss_cfg:
+  - loss_term_weight: 1.0
+    margin: 0.2
+    type: TripletLossSu # their triplet: anchor by anchor, for unbalanced batches
+    log_prefix: triplet
+  - loss_term_weight: 1.0
+    scale: 16
+    type: CrossEntropyLoss
+    log_prefix: softmax
+    log_accuracy: true
+  # open-ratio loss (log d1/d2 hinge, opengait/modeling/losses/open_ratio.py), lambda = 0.5, same settings as SUSTech1K
+  - loss_term_weight: 0.5
+    type: OpenRatioLoss
+    num_folds: 4
+    margin: 0.1 # relative (log-ratio)
+    reduction: nonzero
+    tail_frac: 0.25 # hardest 25 % of the intruders of each fold
+    nm_sequences: true # per-identity min over the template and its individual sequences in the batch
+    detach_second: false
+    log_prefix: open_set
+model_cfg:
+  model: Baseline3D
+  backbone_cfg:
+    type: SwinGaitSu
+    block_2d: BasicBlock
+    block_3d: BasicBlock
+    conv_3d: Conv3DSimple
+    channels: [64, 128, 256, 512]
+    in_channel: 1
+    layers: [1, 4, 4, 2]
+    strides: [1, 2, 2, 1]
+    maxpool: false
+    use_checkpoint: true # gradient checkpointing in the Swin layers (4 GPUs x 32 seqs; theirs: 8 x 16)
+  SeparateFCs:
+    in_channels: 512
+    out_channels: 512
+    parts_num: 15
+  SeparateBNNecks:
+    class_num: 3000
+    in_channels: 512
+    parts_num: 15
+  bin_num:
+    - 15
+  open_set_loss: true
+
+optimizer_cfg:
+  lr: 1.5e-4
+  solver: AdamW
+  weight_decay: 2.0e-2
+
+scheduler_cfg:
+  gamma: 0.1
+  milestones: # FT steps, as the DeepGaitV2 SUSTech1K FT (10k checkpoint = same recipe)
+    - 5000
+    - 8000
+  scheduler: MultiStepLR
+
+trainer_cfg:
+  optimizer_reset: true
+  scheduler_reset: true
+  enable_float16: true # half_percesion float for memory reduction and speedup
+  fix_BN: false
+  with_test: true # test at 10k and 20k
+  log_iter: 100
+  restore_ckpt_strict: true
+  restore_hint: ./pretrained/SwinGait3D_Su2024_Gait3D-60000.pt # noOSL base model
+  save_iter: 10000
+  save_name: SwinGait3D_Gait3D_noOSL_FT_OR
+  sync_BN: true
+  total_iter: 20000
+  sampler:
+    batch_shuffle: true
+    batch_size:
+      - 32 # TripletSampler, batch_size[0] indicates Number of Identity
+      - 4 #                 batch_size[1] indicates Samples sequqnce for each Identity
+    frames_num_max: 50 # max frames number for unfixed training
+    frames_num_min: 10 # min frames number for unfixed training
+    frames_num_per_batch: true
+    frames_skip_num: 0 # skip frames number for ordered training
+    sample_type: unfixed_ordered # fixed control input frames number, unordered for controlling order of input tensor; Other options: unfixed_ordered or all_ordered
+    type: TripletNoRepeatSampler
+  transform:
+    - type: Compose
+      trf_cfg:
+        - type: RandomPerspective
+          prob: 0.3
+        - type: BaseSilTransform
+        - type: RandomHorizontalFlip
+          prob: 0.3
+        - type: RandomRotate
+          prob: 0.3
