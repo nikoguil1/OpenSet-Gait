@@ -1,0 +1,113 @@
+# DeepV2-B8x8-noOSL+FT-B16x8-OP: fine-tuning with OpenPair v2.a (lambda 0.5, same hyperparameters as Gait3D/GREW) on SUSTech1K, MeluXina.
+# Same as DeepGaitV2_sustech1k_OpenRatio_FT16x8_from30f_meluxina.yaml (base DeepV2-B8x8-noOSL, 10k, lr 0.01 -> 1e-3 (5k) -> 1e-4 (8k),
+# batch 16 x 8, 30 frames) with OpenPair v2.a instead of OpenRatio. Goal: OR vs OP with the same recipe.
+data_cfg:
+  dataset_name: SUSTech1K
+  dataset_root: DATASET_ROOT # set by meluxina/run_meluxina.sh (copy extracted to the node SSD)
+  dataset_partition: ./datasets/SUSTech1K/SUSTech1K.json
+  num_workers: 4
+  remove_no_gallery: false # Remove probe if no gallery for it
+  test_dataset_name: SUSTech1K
+
+evaluator_cfg:
+  enable_float16: true
+  restore_ckpt_strict: true
+  restore_hint: 10000
+  save_name: DeepGaitV2_OpenPair_v2a_FT16x8_from30f
+  eval_func: evaluate_SUSTech1K # closed-set R1 + open-set per condition every 5k
+  sampler:
+    batch_shuffle: false
+    batch_size: 4 # number of GPUs
+    sample_type: all_ordered
+    frames_all_limit: 720 # limit the number of sampled frames to prevent out of memory
+  metric: euc
+  transform:
+    - type: BaseSilCuttingTransform
+
+loss_cfg:
+  - loss_term_weight: 1.0
+    margin: 0.2
+    type: TripletLoss
+    log_prefix: triplet
+  - loss_term_weight: 1.0
+    scale: 16
+    type: CrossEntropyLoss
+    log_prefix: softmax
+    log_accuracy: true
+  # open-pair loss v2.a (lambda = 0.5), same hyperparameters as GaitBase / SwinGait3D v2.a
+  - loss_term_weight: 0.5
+    type: OpenPairLoss
+    num_folds: 4
+    margin: 0.2 # same Euclidean space and margin as the triplet
+    reduction: nonzero
+    scale_reference: genuine # idea 1: relative margin, scale invariant
+    scale_detach: false
+    tail_frac: 0.25 # idea 2: hardest 25 % of the intruders of each fold
+    nm_sequences: true # idea 3a: nearest gallery item among templates + individual known sequences
+    log_prefix: open_set
+
+model_cfg:
+  model: DeepGaitV2
+  Backbone:
+    mode: p3d
+    in_channels: 1
+    layers:
+      - 1
+      - 1
+      - 1
+      - 1
+    channels:
+      - 64
+      - 128
+      - 256
+      - 512
+  SeparateBNNecks:
+    class_num: 250
+  open_set_loss: true # feed embed_1 to the loss with log_prefix 'open_set'
+
+optimizer_cfg:
+  lr: 0.01
+  momentum: 0.9
+  solver: SGD
+  weight_decay: 0.0005
+
+scheduler_cfg:
+  gamma: 0.1
+  milestones: # Learning Rate Reduction at each milestones
+    - 5000
+    - 8000
+  scheduler: MultiStepLR
+
+trainer_cfg:
+  enable_float16: true # half_percesion float for memory reduction and speedup
+  fix_BN: false
+  with_test: true
+  log_iter: 100
+  tb_scalar_iter: 1
+  restore_ckpt_strict: true
+  restore_hint: ./pretrained/DeepGaitV2_B8x8_30f-50000.pt # our Base8-30f (8x8, 50k, 30 frames, reproduces the official weights)
+  optimizer_reset: true
+  scheduler_reset: true
+  save_iter: 5000
+  save_name: DeepGaitV2_OpenPair_v2a_FT16x8_from30f
+  sync_BN: true
+  total_iter: 10000
+  sampler:
+    batch_shuffle: true
+    batch_size:
+      - 16 # TripletSampler, batch_size[0] indicates Number of Identity
+      - 8 #                 batch_size[1] indicates Samples sequqnce for each Identity
+    frames_num_fixed: 30 # fixed frames number for training (30, as the official _30_DA weights)
+    frames_skip_num: 4
+    sample_type: fixed_ordered
+    type: TripletSampler
+  transform:
+    - type: Compose
+      trf_cfg:
+        - type: RandomPerspective
+          prob: 0.2
+        - type: BaseSilCuttingTransform
+        - type: RandomHorizontalFlip
+          prob: 0.2
+        - type: RandomRotate
+          prob: 0.2
