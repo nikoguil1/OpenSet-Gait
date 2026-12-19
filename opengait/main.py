@@ -1,5 +1,6 @@
 
 import os
+import datetime
 import argparse
 import torch
 import torch.nn as nn
@@ -61,7 +62,10 @@ def run_model(cfgs, training):
 
 
 if __name__ == '__main__':
-    torch.distributed.init_process_group('nccl', init_method='env://')
+    # NCCL_TIMEOUT (seconds), if set, replaces the default 10 min collective timeout: rank 0 alone runs the open-set
+    # evaluation of large test sets (GREW > 10 min) while the other ranks wait in the next sampler broadcast.
+    pg_kwargs = {'timeout': datetime.timedelta(seconds=int(os.environ['NCCL_TIMEOUT']))} if os.environ.get('NCCL_TIMEOUT') else {}
+    torch.distributed.init_process_group('nccl', init_method='env://', **pg_kwargs)
     if torch.distributed.get_world_size() != torch.cuda.device_count():
         raise ValueError("Expect number of available GPUs({}) equals to the world size({}).".format(
             torch.cuda.device_count(), torch.distributed.get_world_size()))

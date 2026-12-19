@@ -65,9 +65,9 @@ echo "Detected $N_GPUS GPUs"
 
 if [ "${SMOKE:-0}" = "1" ]; then
     PY python - "$JOB_CFG" <<'PYEOF'
-import sys, yaml
+import os, sys, yaml
 p = sys.argv[1]; c = yaml.safe_load(open(p))
-c['trainer_cfg'].update(total_iter=30, log_iter=10, with_test=False, save_iter=100000,
+c['trainer_cfg'].update(total_iter=int(os.environ.get('SMOKE_ITERS', 30)), log_iter=10, with_test=False, save_iter=100000,
                         save_name='SMOKE_' + c['trainer_cfg']['save_name'])
 yaml.safe_dump(c, open(p, 'w'), sort_keys=False)
 PYEOF
@@ -78,7 +78,7 @@ elif [ "$PHASE" = "train" ]; then
     if [ -n "$LAST_CKPT" ]; then
         RESTORE=$((10#$(basename "$LAST_CKPT" .pt | sed 's/.*-//')))
         PY python - "$JOB_CFG" "$RESTORE" <<'PYEOF'
-import sys, yaml
+import os, sys, yaml
 p, it = sys.argv[1], int(sys.argv[2]); c = yaml.safe_load(open(p))
 c['trainer_cfg'].update(restore_hint=it, optimizer_reset=False, scheduler_reset=False, restore_ckpt_strict=True)
 yaml.safe_dump(c, open(p, 'w'), sort_keys=False)
