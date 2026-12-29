@@ -67,6 +67,100 @@ def reference(emb, labels, num_folds=4, margin=0.1, tail_frac=None, nm_sequences
     return sum(active) / len(active) if active else 0.0
 
 
+def reference_bank(emb, labels, bank, seen, num_folds=4, margin=0.1, tail_frac=None, nm_sequences=False, eps=1e-6):
+    """Literal reference with a memory bank [p, K, c]: one candidate per identity j != own; in-batch distance for the
+    fold's gallery identities, d(x, b_j) for the other seen identities."""
+    uniq = torch.unique(labels)
+    K = bank.shape[1]
+    terms = []
+    for fold in torch.chunk(uniq, num_folds):
+        G, gl, pm, pu = OpenPairLoss.split_fold(labels, uniq, fold)
+        tmpl = {int(l): emb[i].mean(0) for l, i in zip(gl, G)}
+
+        def d_id(x, j):
+            if j in tmpl:
+                d = dist(x, tmpl[j])
+                if nm_sequences:
+                    d = min([d] + [dist(x, emb[i]) for i in torch.nonzero(labels == j).view(-1).tolist()])
+                return float(d)
+            return float(dist(x, bank[:, j].T)) if seen[j] else float('inf')
+        s_gen = []
+        for m in pm:
+            y = int(labels[m])
+            other = min(d_id(emb[m], j) for j in range(K) if j != y)
+            s_gen.append(math.log(float(dist(emb[m], tmpl[y])) + eps) - math.log(other + eps))
+        s_nm = []
+        for u in pu:
+            ds = sorted(d_id(emb[u], j) for j in range(K) if j != int(labels[u]))
+            s_nm.append(math.log(ds[0] + eps) - math.log(ds[1] + eps))
+        if tail_frac is not None:
+            s_nm = sorted(s_nm)[:max(1, math.ceil(tail_frac * len(s_nm)))]
+        terms += [max(0.0, g - n + margin) for g in s_gen for n in s_nm]
+    active = [t for t in terms if t > 0]
+    return sum(active) / len(active) if active else 0.0
+
+
+def bank_tests():
+    K = 5 * N_IDS + 10  # labels are 2, 7, 12, ... < K
+    emb, lab = batch(3.0, perm=True)
+    plain = float(loss_of(emb, lab, tail_frac=0.25, nm_sequences=True)[0])
+    fn = OpenRatioLoss(tail_frac=0.25, nm_sequences=True, memory_bank=True, num_classes=K)
+    first, info = OpenRatioLoss.forward.__wrapped__(fn, embeddings=emb, labels=lab)
+    check('empty bank -> plain loss, bank then filled', close(float(first), plain) and float(info['bank_active']) == 0
+          and int(fn.bank_seen.sum()) == N_IDS)
+
+    # bank built from another batch of other identities (and some shared ones), then a new batch
+    for cfg in [{}, {'tail_frac': 0.25, 'nm_sequences': True}]:
+        fn = OpenRatioLoss(memory_bank=True, num_classes=K, **cfg)
+        src, src_lab = batch(1.0, seed=3)
+        src_lab = (src_lab + 1) % K  # labels 3, 8, ...: identities absent from the next batch
+        OpenRatioLoss.forward.__wrapped__(fn, embeddings=src, labels=src_lab)
+        OpenRatioLoss.forward.__wrapped__(fn, embeddings=src[:40], labels=lab[:40])  # also some batch identities
+        bank, seen = fn.bank.clone(), fn.bank_seen.clone()
+        emb, lab2 = batch(3.0, seed=5, perm=True)
+        got, info = OpenRatioLoss.forward.__wrapped__(fn, embeddings=emb, labels=lab2)
+        ref = reference_bank(emb, lab2, bank, seen, **cfg)
+        check(f'bank matches literal reference {cfg}: {float(got):.6f} vs {ref:.6f} (nm_from_bank '
+              f'{float(info["nm_from_bank"]):.2f})', close(float(got), ref) and float(info['bank_active']) == 1)
+
+    fn = OpenRatioLoss(memory_bank=True, num_classes=K, bank_start_iter=2)
+    emb, lab = batch(3.0, perm=True)
+    act = [float(OpenRatioLoss.forward.__wrapped__(fn, embeddings=emb, labels=lab)[1]['bank_active']) for _ in range(3)]
+    check(f'bank_start_iter delays use, bank filled meanwhile: {act}', act == [0, 0, 1])
+
+    fn = OpenRatioLoss(memory_bank=True, num_classes=K, nm_sequences=True)
+    OpenRatioLoss.forward.__wrapped__(fn, embeddings=batch(1.0, seed=7)[0], labels=(lab + 1) % K)
+    e = emb.detach().clone().requires_grad_(True)
+    l, _ = OpenRatioLoss.forward.__wrapped__(fn, embeddings=e, labels=lab)
+    l.sum().backward()
+    check('bank: finite gradient, bank constant', bool(torch.isfinite(e.grad).all()) and float(e.grad.abs().sum()) > 0
+          and not fn.bank.requires_grad)
+
+    vals = []
+    for sc in (1.0, 7.3):
+        fn = OpenRatioLoss(memory_bank=True, num_classes=K, tail_frac=0.25)
+        OpenRatioLoss.forward.__wrapped__(fn, embeddings=sc * batch(1.0, seed=7)[0], labels=(lab + 1) % K)
+        vals.append(float(OpenRatioLoss.forward.__wrapped__(fn, embeddings=sc * emb, labels=lab)[0]))
+    check('bank: scale invariant', close(vals[0], vals[1]))
+
+    fn = OpenRatioLoss(memory_bank=True, num_classes=K, bank_momentum=0.2)
+    e1, l1 = batch(1.0, seed=8)
+    _, info = OpenRatioLoss.forward.__wrapped__(fn, embeddings=e1, labels=l1)
+    check('bank_drift nan before any revisit', math.isnan(float(info['bank_drift'])))
+    _, info = OpenRatioLoss.forward.__wrapped__(fn, embeddings=e1, labels=l1)
+    check(f'bank_drift 0 when the identities return unchanged ({float(info["bank_drift"]):.2e})',
+          abs(float(info['bank_drift'])) < 1e-9)
+    e2 = e1 + 0.5
+    _, info = OpenRatioLoss.forward.__wrapped__(fn, embeddings=e2, labels=l1)
+    expect = 0.5 * math.sqrt(C)  # every coordinate shifted by 0.5
+    check(f'bank_drift measures the shift: {float(info["bank_drift"]):.4f} vs {expect:.4f}, rel '
+          f'{float(info["bank_drift_rel"]):.3f}', close(float(info['bank_drift']), expect)
+          and float(info['bank_drift_rel']) > 0)
+    j = int(l1[0])
+    check('momentum 0.2: bank = 0.2 old + 0.8 new', torch.allclose(
+        fn.bank[:, j].double(), (0.2 * e1[l1 == j].mean(0) + 0.8 * e2[l1 == j].mean(0)).permute(1, 0), atol=1e-5))
+
+
 def close(a, b, rtol=1e-5):
     """The loss casts embeddings to float32 (AMP-safe); the reference is float64: compare at float32 precision."""
     return abs(a - b) <= rtol * max(1.0, abs(b))
@@ -112,6 +206,7 @@ def main():
     l.sum().backward()
     check('detach_second runs with gradient', float(emb2.grad.abs().sum()) > 0)
     check('logged keys', {'loss', 'active_frac', 's_gen', 's_nm', 'misranked_frac'} <= set(info))
+    bank_tests()
     print('all tests passed')
 
 

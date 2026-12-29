@@ -120,10 +120,10 @@ class OpenPairLoss(BaseLoss):
         emb = embeddings.detach().float().permute(2, 0, 1)  # [p, n, c]
         p, _, c = emb.shape
         if self.bank is None or self.bank.device != emb.device:
-            self.bank = torch.zeros(p, self.num_classes, c, device=emb.device)
+            self.bank = torch.zeros(p, self.num_classes, c, device=emb.device, dtype=emb.dtype)
             self.bank_seen = torch.zeros(self.num_classes, dtype=torch.bool, device=emb.device)
         ids, inv = torch.unique(labels, return_inverse=True)
-        means = torch.zeros(p, len(ids), c, device=emb.device).index_add_(1, inv, emb)
+        means = torch.zeros(p, len(ids), c, device=emb.device, dtype=emb.dtype).index_add_(1, inv, emb)
         means /= torch.bincount(inv, minlength=len(ids)).float().view(1, -1, 1)
         seen = self.bank_seen[ids].view(1, -1, 1)
         m = self.bank_momentum

@@ -28,7 +28,26 @@ Options (same meaning as OpenPairLoss):
   - detach_second: no gradient through d_(2) of the intruders (only d_(1) is pushed away), against a possible
     conflict with the triplet loss, which separates the identities that this term pulls the intruder towards.
   - reduction 'nonzero' (mean over active pairs) or 'mean'.
-Logs s_gen, s_nm (means before the tail selection), active_frac and misranked_frac (mated probes with s_gen > 0).
+  - memory_bank: the in-batch gallery has ~24 identities and the test gallery hundreds to thousands, so the in-batch
+    d_(1), d_(2) of an intruder and the nearest other identity of a mated probe are far from their test values (the
+    FNIR@1%FPIR threshold is set by the few intruders that fall closest to some enrolled identity; GaitBase on Gait3D:
+    nearest intruder template 1.37 among 24 vs 1.09 among all 2999 training identities vs 1.10 on test). With
+    memory_bank: true every probe (mated or intruder) is compared with one template per training identity:
+        d(x, j) = in-batch distance (template, or template U sequences with nm_sequences)  if j is a gallery
+                  identity of the fold (current model, with gradient)
+                  d(x, b_j)  otherwise, b_j = EMA of the per-identity mean embedding (constant, no gradient)
+    and the probe's own identity is always excluded from the candidates (d_other of mated probes; d_(1), d_(2) of
+    intruders). Every identity has exactly one candidate distance, so d_(1) and d_(2) always come from two different
+    identities. The genuine numerator d(x_m, g_y) stays the in-batch template. The log-ratio is scale invariant, so the
+    bank cannot be satisfied by shrinking the embedding space (what discarded the bank in OpenPairLoss, with raw
+    distances and an absolute margin). Staleness at high lr remains: the bank is filled from the first iteration but
+    used only from bank_start_iter on (forward calls counted by the loss, reset on restart; set it after the first lr
+    milestone). The bank is not saved in checkpoints. Labels must be class indices in [0, num_classes).
+Logs s_gen, s_nm (means before the tail selection), active_frac and misranked_frac (mated probes with s_gen > 0);
+with memory_bank also bank_active, bank_filled, nm_from_bank (intruders whose d_(1) is a bank identity) and
+gen_from_bank (mated probes whose nearest other identity is a bank identity), bank_drift (staleness: distance between
+the stored template of each revisited identity and its mean embedding in the current batch, before the update) and
+bank_drift_rel (bank_drift / mean genuine distance d(x_m, g_y) of the step); nan while no identity has been revisited.
 """
 import math
 
@@ -48,8 +67,13 @@ def two_smallest(d):
 
 class OpenRatioLoss(BaseLoss):
     def __init__(self, num_folds=4, margin=0.1, reduction='nonzero', tail_frac=None, nm_sequences=False,
-                 detach_second=False, eps=1e-6, loss_term_weight=1.0):
+                 detach_second=False, eps=1e-6, memory_bank=False, num_classes=None, bank_momentum=0.5,
+                 bank_start_iter=0, loss_term_weight=1.0):
         super(OpenRatioLoss, self).__init__(loss_term_weight)
+        if memory_bank and not num_classes:
+            raise ValueError('memory_bank needs num_classes (number of training identities)')
+        if not 0 <= bank_momentum < 1:
+            raise ValueError(f'bank_momentum must be in [0, 1), got {bank_momentum}')
         if reduction not in ('nonzero', 'mean'):
             raise ValueError(f"reduction must be 'nonzero' or 'mean', got {reduction!r}")
         if tail_frac is not None and not 0 < tail_frac <= 1:
@@ -61,6 +85,43 @@ class OpenRatioLoss(BaseLoss):
         self.nm_sequences = nm_sequences
         self.detach_second = detach_second
         self.eps = eps
+        self.memory_bank = memory_bank
+        self.num_classes = num_classes
+        self.bank_momentum = bank_momentum
+        self.bank_start_iter = bank_start_iter
+        self.num_calls = 0
+        # Plain tensors (not buffers): the bank is not part of the state dict / checkpoints.
+        self.bank = None  # [p, num_classes, c], float32
+        self.bank_seen = None  # [num_classes] bool
+
+    @torch.no_grad()
+    def bank_drift(self, embeddings, labels):
+        """Staleness of the bank: mean-over-parts distance between the stored template of every identity of the batch
+        that was already in the bank and its mean embedding in this batch (before the update); nan if none."""
+        if self.bank is None:
+            return float('nan')
+        emb = embeddings.detach().float().permute(2, 0, 1)  # [p, n, c]
+        ids, inv = torch.unique(labels, return_inverse=True)
+        seen = self.bank_seen[ids]
+        if not bool(seen.any()):
+            return float('nan')
+        means = torch.zeros(emb.shape[0], len(ids), emb.shape[2], device=emb.device, dtype=emb.dtype).index_add_(1, inv, emb)
+        means /= torch.bincount(inv, minlength=len(ids)).to(emb.dtype).view(1, -1, 1)
+        d = (self.bank[:, ids[seen]] - means[:, seen]).norm(dim=2).mean(0)  # [n_seen]
+        return float(d.mean())
+
+    def update_bank(self, embeddings, labels):
+        self.last_drift = self.bank_drift(embeddings, labels)
+        OpenPairLoss.update_bank(self, embeddings, labels)
+
+    def with_bank(self, d_batch, labels_gallery, d_bank, own_label):
+        """Per-identity candidate distances [K, n]: in-batch d_batch [n_g, n] for the fold's gallery identities, bank
+        distances d_bank [K, n] (constant) for the other seen identities, inf for unseen ones and for own_label [n]."""
+        own = torch.arange(self.num_classes, device=own_label.device).unsqueeze(1) == own_label.unsqueeze(0)  # [K, n]
+        d = d_bank.masked_fill(own | ~self.bank_seen.unsqueeze(1), float('inf'))
+        from_bank = torch.ones_like(d, dtype=torch.bool).index_fill(0, labels_gallery, False)
+        d = d.index_copy(0, labels_gallery, d_batch.masked_fill(own[labels_gallery], float('inf')))
+        return d, from_bank
 
     def identity_distances(self, gallery, labels_gallery, known_idx, labels, embeddings, emb_x):
         """Mean-over-parts distance of probes emb_x [p, n, c] to every known identity of the fold: [n_g, n].
@@ -84,7 +145,15 @@ class OpenRatioLoss(BaseLoss):
         unique_labels = torch.unique(labels)
         folds = torch.chunk(unique_labels, self.num_folds)
         log = lambda x: torch.log(x + self.eps)
-        hinges, s_gen_all, s_nm_all, misranked = [], [], [], []
+        if self.memory_bank and labels.max() >= self.num_classes:
+            raise ValueError(f'label {int(labels.max())} >= num_classes {self.num_classes}')
+        use_bank = self.memory_bank and self.num_calls >= self.bank_start_iter and self.bank is not None \
+            and bool(self.bank_seen.any())
+        self.num_calls += 1
+        if use_bank:
+            # mean-over-parts distance of every sample to every bank template, computed once: [K, n]
+            d_bank_all = compute_distance(self.bank, embeddings.permute(2, 0, 1).contiguous().float()).mean(0)
+        hinges, s_gen_all, s_nm_all, misranked, nm_bank, gen_bank, d_gen_all = [], [], [], [], [], [], []
         for fold in folds:
             gallery_idx, labels_gallery, probe_match, probe_nonmatch = OpenPairLoss.split_fold(
                 labels, unique_labels, fold)
@@ -103,11 +172,22 @@ class OpenRatioLoss(BaseLoss):
             d_cand_m = self.identity_distances(gallery, labels_gallery, known_idx, labels, embeddings, emb_m) \
                 if self.nm_sequences else d_tmpl_m
             # a mated probe is also one of the known sequences of its own identity: masked out here
-            d_other = d_cand_m.masked_fill(own, float('inf')).min(0)[0]  # [n_m]
+            if use_bank:
+                d_full, from_bank = self.with_bank(d_cand_m, labels_gallery, d_bank_all[:, probe_match],
+                                                   labels[probe_match])
+                d_other, arg = d_full.min(0)
+                gen_bank.append(from_bank.gather(0, arg.unsqueeze(0)).squeeze(0).float())
+            else:
+                d_other = d_cand_m.masked_fill(own, float('inf')).min(0)[0]  # [n_m]
             s_gen = log(d_gen) - log(d_other)
+            d_gen_all.append(d_gen.detach())
 
             # non-mated probes: two nearest identities
             d_cand_u = self.identity_distances(gallery, labels_gallery, known_idx, labels, embeddings, emb_u)  # [n_g, n_u]
+            if use_bank:
+                d_cand_u, from_bank = self.with_bank(d_cand_u, labels_gallery, d_bank_all[:, probe_nonmatch],
+                                                     labels[probe_nonmatch])
+                nm_bank.append(from_bank.gather(0, d_cand_u.argmin(0, keepdim=True)).squeeze(0).float())
             d1, d2 = two_smallest(d_cand_u)
             if self.detach_second:
                 d2 = d2.detach()
@@ -121,6 +201,20 @@ class OpenRatioLoss(BaseLoss):
                 s_nm = s_nm.topk(k, largest=False)[0]  # hardest intruders: most negative (one identity stands out)
             hinges.append(F.relu(s_gen.unsqueeze(1) - s_nm.unsqueeze(0) + self.margin).flatten())
 
+        if self.memory_bank:
+            self.update_bank(embeddings, labels)  # after the distances: this step used the previous bank
+            dev = embeddings.device
+            mean_gen = float(torch.cat(d_gen_all).mean()) if d_gen_all else float('nan')
+            self.info.update({
+                'bank_drift': torch.tensor([self.last_drift], device=dev),
+                'bank_drift_rel': torch.tensor([self.last_drift / mean_gen], device=dev),
+                'bank_active': torch.tensor([float(use_bank)], device=embeddings.device),
+                'bank_filled': self.bank_seen.float().mean().view(1),
+                'nm_from_bank': (torch.cat(nm_bank).mean().view(1) if nm_bank
+                                 else torch.zeros(1, device=embeddings.device)),
+                'gen_from_bank': (torch.cat(gen_bank).mean().view(1) if gen_bank
+                                  else torch.zeros(1, device=embeddings.device)),
+            })
         if not hinges:
             zero = embeddings.sum() * 0
             return zero.view(1), {'loss': zero.detach().view(1)}
