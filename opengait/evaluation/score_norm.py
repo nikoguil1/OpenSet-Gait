@@ -2,7 +2,8 @@
 
 Re-scores a stored open-set pkl (roc_data/<dataset>_<save_name>_openset.pkl, written by the evaluators)
 with the same per-subject mean templates, Euclidean distance, fixed non-mated splits and metrics as
-run_su2024 (evaluate_Gait3D / evaluate_GREW) or evaluate_SUSTech1K (per condition), replacing the score
+run_su2024 (evaluate_Gait3D / evaluate_GREW / evaluate_CCGR_MINI) or evaluate_SUSTech1K / evaluate_CCPG (per condition),
+replacing the score
 by a normalised one. The statistics of each probe use ONLY the templates still enrolled in the split
 (the removed non-mated templates are excluded), so nothing outside the deployable gallery is used.
 All methods keep the per-probe ranking (lower = better), so Rank-1 and DIR@rank are unchanged.
@@ -22,8 +23,10 @@ Methods:
 
 Usage (from the repo root, venv active):
   python opengait/evaluation/score_norm.py <dataset> <save_name> <methods,comma> <out.pkl> [conditions,comma]
-  conditions only for SUSTech1K (keys of SUSTECH1K_PROBES, e.g. Overall,OverallNoNight,Night).
-Output: pickle {method: [per-split metric dicts]} ({(condition, method): ...} for SUSTech1K).
+  conditions only for SUSTech1K (keys of SUSTECH1K_PROBES, e.g. Overall,OverallNoNight,Night) and CCPG
+  (All + keys of CCPG_CONDITIONS, default All,CL,UP,DN,BG; each condition has its own gallery,
+  All pools the four with one shared threshold).
+Output: pickle {method: [per-split metric dicts]} ({(condition, method): ...} for SUSTech1K and CCPG).
 """
 import os
 import sys
@@ -95,6 +98,23 @@ def main(dataset, save_name, methods, out, conditions=None, roc_dir='roc_data'):
             if exc:
                 pm &= ~np.any([np.char.find(T, k) >= 0 for k in exc], axis=0)
             for meth, v in rescore(euc(F[pm], tm), L[pm], tl, U, methods).items():
+                res[(cond, meth)] = v
+            print(dataset, save_name, cond, 'done', flush=True)
+    elif dataset == 'CCPG':
+        from evaluation.evaluator import CCPG_CONDITIONS, ccpg_all_distances
+        F, L, T = P['features'], np.asarray(P['labels']).astype(str), np.asarray(P['types']).astype(str)
+        U = openset.load_su2024_splits(dataset, 'official')
+        for cond in conditions or ['All'] + list(CCPG_CONDITIONS):
+            if cond == 'All':  # four conditions pooled, each probe against its own condition's gallery templates
+                d, pl, tl, _ = ccpg_all_distances(F, L, T, lambda x, y, m: euc(x, y))
+                for meth, v in rescore(d, pl, tl, U, methods).items():
+                    res[(cond, meth)] = v
+                print(dataset, save_name, cond, 'done', flush=True)
+                continue
+            probe_types, gallery_types = CCPG_CONDITIONS[cond]
+            pm, g = np.isin(T, probe_types), np.isin(T, gallery_types)
+            tm, tl = openset.subject_templates(F[g], L[g], normalize=False)
+            for meth, v in rescore(euc(F[pm], tm), L[pm], np.asarray(tl).astype(str), U, methods).items():
                 res[(cond, meth)] = v
             print(dataset, save_name, cond, 'done', flush=True)
     else:

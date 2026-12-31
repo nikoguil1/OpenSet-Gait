@@ -1,0 +1,115 @@
+# DeepV2-B8x16-OR: + OpenRatio (lambda 0.5), same loss block as SUSTech1K.
+# CCPG, LUMI (8 GCDs, global batch 8 ids x 16 seqs, sync BN). Recipe = ncubero exp28_03_2026_DeepGaitV2_DA2_aligned_silh:
+# 30 frames fixed_ordered, DA (perspective/flip/rotate p 0.2), SGD lr 0.1, milestones 20k/40k/50k, 60k.
+# Data: ccpg-aligned-sils (64x64 cut_img, data_work/scripts/organize_ccpg_sils.py). Test every 10k: evaluate_CCPG
+# (official R1 + su2024 open-set per condition, 50 fixed sets of 22/100 non-mated).
+data_cfg:
+  dataset_name: CCPG
+  dataset_root: DATASET_ROOT
+  dataset_partition: ./datasets/CCPG/CCPG.json
+  num_workers: 4
+  remove_no_gallery: false
+  test_dataset_name: CCPG
+  pin_memory: true
+  non_blocking: true
+  prefetch_factor: 4
+evaluator_cfg:
+  enable_float16: true
+  restore_ckpt_strict: true
+  restore_hint: 60000
+  save_name: DeepGaitV2_CCPG_OpenRatio_B8x16
+  eval_func: evaluate_CCPG
+  sampler:
+    batch_shuffle: false
+    batch_size: 8
+    sample_type: all_ordered
+    frames_all_limit: 720
+  metric: euc
+  transform:
+  - type: Compose
+    trf_cfg:
+    - type: BaseSilCuttingTransform
+loss_cfg:
+- loss_term_weight: 1.0
+  margin: 0.2
+  type: TripletLoss
+  log_prefix: triplet
+- loss_term_weight: 1.0
+  scale: 16
+  type: CrossEntropyLoss
+  log_prefix: softmax
+  log_accuracy: true
+- loss_term_weight: 0.5
+  type: OpenRatioLoss
+  num_folds: 4
+  margin: 0.1
+  reduction: nonzero
+  tail_frac: 0.25
+  nm_sequences: true
+  detach_second: false
+  log_prefix: open_set
+model_cfg:
+  model: DeepGaitV2
+  Backbone:
+    mode: p3d
+    in_channels: 1
+    layers:
+    - 1
+    - 1
+    - 1
+    - 1
+    channels:
+    - 64
+    - 128
+    - 256
+    - 512
+  SeparateBNNecks:
+    class_num: 100
+  open_set_loss: true
+optimizer_cfg:
+  lr: 0.1
+  momentum: 0.9
+  solver: SGD
+  weight_decay: 0.0005
+scheduler_cfg:
+  gamma: 0.1
+  milestones:
+  - 20000
+  - 40000
+  - 50000
+  scheduler: MultiStepLR
+trainer_cfg:
+  find_unused_parameters: true
+  enable_float16: true
+  fix_BN: false
+  log_iter: 100
+  log_image: 10000
+  with_test: true
+  restore_ckpt_strict: true
+  restore_hint: 0
+  save_iter: 10000
+  save_name: DeepGaitV2_CCPG_OpenRatio_B8x16
+  sync_BN: true
+  total_iter: 60000
+  sampler:
+    batch_shuffle: true
+    batch_size:
+    - 8
+    - 16
+    frames_num_fixed: 30
+    frames_skip_num: 4
+    frames_num_max: 40
+    frames_num_min: 20
+    sample_type: fixed_ordered
+    type: TripletSampler
+  transform:
+  - type: Compose
+    trf_cfg:
+    - type: RandomPerspective
+      prob: 0.2
+    - type: BaseSilCuttingTransform
+    - type: RandomHorizontalFlip
+      prob: 0.2
+    - type: RandomRotate
+      prob: 0.2
+  tb_scalar_iter: 1

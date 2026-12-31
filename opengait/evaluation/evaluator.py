@@ -477,7 +477,40 @@ def closed_and_openset(probe_features, gallery_features, probe_lbls, gallery_lbl
 
 
 
-def evaluate_CCPG(data, dataset, metric='euc'):
+# CCPG official conditions: probe types and gallery types (same lists as probe_seq_dict / gallery_seq_dict below)
+CCPG_CONDITIONS = {'CL': (["U0_D0_BG", "U0_D0"], ["U1_D1", "U2_D2", "U3_D3"]),
+                   'UP': (["U3_D3"], ["U0_D3"]),
+                   'DN': (["U1_D0"], ["U1_D1"]),
+                   'BG': (["U0_D0_BG"], ["U0_D0"])}
+
+
+# Distance given to a subject without gallery in a condition (UP: one test subject has no U0_D3 sequence) in the pooled
+# 'All' matrix: finite, so that the verification ROC accepts it, and far beyond any real distance.
+CCPG_NO_TEMPLATE = 1e6
+
+
+def ccpg_all_distances(features, labels, types, dist_fn, metric='euc'):
+    """Pooled CCPG open set ('All'): the probes of the four conditions, each against the per-subject mean templates of
+    its OWN condition's gallery (types in CCPG_CONDITIONS), stacked into one [n_probes, n_subjects] distance matrix
+    (subjects = union over the conditions; a subject absent from a condition's gallery gets CCPG_NO_TEMPLATE).
+    One threshold is then shared by every condition, as the 'Overall' row of SUSTech1K.
+    Returns (dist, probe_lbls, template_lbls, probe_condition)."""
+    labels, types = np.asarray(labels).astype(str), np.asarray(types).astype(str)
+    blocks = []
+    for cond, (probe_types, gallery_types) in CCPG_CONDITIONS.items():
+        pm, gm = np.isin(types, probe_types), np.isin(types, gallery_types)
+        tm, tl = openset.subject_templates(features[gm], labels[gm], normalize=metric == 'cos')
+        blocks.append((cond, pm, dist_fn(features[pm], tm, metric), np.asarray(tl).astype(str)))
+    ids = np.unique(np.concatenate([b[3] for b in blocks]))
+    dist = np.full((sum(b[1].sum() for b in blocks), len(ids)), CCPG_NO_TEMPLATE, dtype=np.float64)
+    probe_lbls, probe_cond, row = [], [], 0
+    for cond, pm, d, tl in blocks:
+        dist[row:row + len(d), np.searchsorted(ids, tl)] = d
+        probe_lbls.append(labels[pm]); probe_cond += [cond] * len(d); row += len(d)
+    return dist, np.concatenate(probe_lbls), ids, np.asarray(probe_cond)
+
+
+def evaluate_CCPG(data, dataset, metric='euc', save_name=None, openset_cfg=None):
     msg_mgr = get_msg_mgr()
 
     feature, label, seq_type, view = data['embeddings'], data['labels'], data['types'], data['views']
@@ -596,7 +629,70 @@ def evaluate_CCPG(data, dataset, metric='euc'):
         msg_mgr.log_info('UP: {}'.format(de_diag(acc[1, :, :, i], True)))
         msg_mgr.log_info('DN: {}'.format(de_diag(acc[2, :, :, i], True)))
         msg_mgr.log_info('BG: {}'.format(de_diag(acc[3, :, :, i], True)))
+
+    # Open set (openset.SU2024_CFG, as SUSTech1K): for each condition, one mean template per subject over the
+    # condition's official gallery types (every view) and its official probes (every view); the same 50 fixed sets
+    # of 21.5 % non-mated subjects (openset.SU2024_SPLITS['CCPG']) are removed from the gallery of every condition.
+    os_cfg = {**openset.DEFAULT_CFG, 'su2024_similarity': ['euc'], **(openset_cfg or {})}
+    feature32 = np.asarray(feature, np.float32)
+    seq_type = np.asarray(seq_type)
+    su_sets = openset.load_su2024_splits(dataset, os_cfg['su2024_splits'])
+    msg_mgr.log_info('===Open-set (CCPG)=== non-mated sets: '
+                     + (f'{len(su_sets)} fixed' if su_sets is not None else 'random'))
+    dist_fn = lambda x, y, m: cuda_dist(np.asarray(x, np.float32), np.asarray(y, np.float32), m).cpu().numpy()
+    os_results = {}
+    for cond, (probe_seq, gallery_seq) in CCPG_CONDITIONS.items():
+        pmask, gmask = np.isin(seq_type, probe_seq), np.isin(seq_type, gallery_seq)
+        for sim in os_cfg['su2024_similarity']:
+            res = openset.run_su2024(feature32[pmask], feature32[gmask], label[pmask], label[gmask], dist_fn,
+                                     similarity=sim, localscore_k=0, cfg={'unknown_sets': su_sets})
+            os_results.update({f'{name}_{cond}': r for name, r in res.items()})
+        msg_mgr.log_info(f'{cond}: {pmask.sum()} probes, {gmask.sum()} gallery sequences, '
+                         f'{len(np.unique(label[gmask]))} subjects')
+    # 'All': the four conditions at the same time (each probe against its condition's gallery, one shared threshold)
+    for sim in os_cfg['su2024_similarity']:
+        d_all, p_all, t_all, _ = ccpg_all_distances(feature32, label, seq_type, dist_fn, sim)
+        name = 'su2024' + ('_cos' if sim == 'cos' else '')
+        os_results.update(openset.run_protocol(-openset.to_similarity(d_all, sim), p_all, t_all,
+                                               {**openset.SU2024_CFG, 'name': f'{name}_All', 'unknown_sets': su_sets}))
+    msg_mgr.log_info(f'All: {len(p_all)} probes (CL+UP+DN+BG), {len(t_all)} subjects')
+    for line in openset.format_summary(os_results):
+        msg_mgr.log_info(line)
+    for sim in os_cfg['su2024_similarity']:
+        name = 'su2024' + ('_cos' if sim == 'cos' else '')
+        conds = [os_results[f'{name}_{c}']['median'] for c in ['CL', 'UP', 'DN', 'BG']]
+        msg_mgr.log_info(f'[{name}, mean of the 4 condition medians] ' + ' '.join(
+            f'{k}={np.mean([c[k] for c in conds]):.2f}' for k in conds[0] if not k.startswith('n_')))
+    result_dict.update(openset.to_scalars(os_results))
+    path = openset.save_results(os_results, dataset, save_name or 'model', os_cfg['output_dir'], metric=metric,
+                                features=feature32, labels=label, types=seq_type, views=view_np)
+    msg_mgr.log_info(f'Open-set results saved to {os.path.abspath(path)}')
     return result_dict
+
+
+def evaluate_CCGR_MINI(data, dataset, metric='euc', save_name=None, openset_cfg=None,
+                       partition='./datasets/CCGR-MINI/CCGR-MINI.json'):
+    """CCGR-MINI: official closed-set protocol (ShinanZou/CCGR, CCGR-Benchmark branch) + open-set protocol.
+
+    The test sequences whose 'id-type-view' key is listed in GALLERY_SET form the gallery (2 per subject);
+    every other test sequence is a probe. Closed set: Rank-1/5/10, mAP and mINP on the full gallery (as the
+    official evaluator). Open set: as Gait3D/GREW (closed_and_openset), su2024 with the fixed sets of
+    openset.SU2024_SPLITS['CCGR-MINI'] (21.5 % non-mated, one mean template per subject).
+    """
+    import json
+    msg_mgr = get_msg_mgr()
+    features, labels, types, views = data['embeddings'], data['labels'], data['types'], data['views']
+    with open(partition, 'rb') as f:
+        gallery_set = set(json.load(f)['GALLERY_SET'])
+    probe_mask = np.array(['-'.join([lab, typ, vie]) not in gallery_set
+                           for lab, typ, vie in zip(labels, types, views)])
+    labels = np.asarray(labels)
+    msg_mgr.log_info(f"CCGR-MINI: {probe_mask.sum()} probes, {(~probe_mask).sum()} gallery sequences")
+    # legacy10 is specific to the old Gait3D evaluation
+    openset_cfg = {'legacy_split': False, **(openset_cfg or {})}
+    return closed_and_openset(features[probe_mask], features[~probe_mask], labels[probe_mask],
+                              labels[~probe_mask], dataset, metric, save_name, openset_cfg)
+
 
 def evaluate_scoliosis(data, dataset, metric='euc'):
 

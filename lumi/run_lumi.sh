@@ -39,6 +39,7 @@ case "$DATASET" in
     SUSTech1K) DATASET_TAR="$PROJ/datasets/SUSTech1K/SUSTech1K-sils-pkl.tar.gz"; DATASET_NFILES=25239 ;;
     Gait3D)    DATASET_TAR="$PROJ/datasets/Gait3D/Gait3D-sils-64-44-pkl.tar.gz"; DATASET_NFILES=25309 ;; # 8.7 GB extracted
     GREW)      DATASET_TAR="$PROJ/datasets/GREW/GREW-pkl.tar.gz"; DATASET_NFILES=126887 ;;              # 54 GB extracted (node RAM disk)
+    CCPG)      DATASET_TAR="$PROJ/datasets/CCPG/ccpg-aligned-sils.tar.gz"; DATASET_NFILES=16365 ;;      # 6.8 GB extracted; 64x64 aligned sils (data_work/scripts/organize_ccpg_sils.py)
     *) echo "Unknown DATASET=$DATASET"; exit 1 ;;
 esac
 

@@ -60,7 +60,10 @@ SU2024_SPLITS = {'Gait3D': 'datasets/Gait3D/su2024_nonmated_ids.json',
                  # the json stores the complement as nonmated_ids (78.5 % non-mated, gallery 01 / probe 02)
                  'GREW': 'datasets/GREW/su2024_nonmated_ids.json',
                  # SUSTech1K: Su et al. released no sets; ours, same 21.5 % as Gait3D (50 x 172 of the 800 test IDs)
-                 'SUSTech1K': 'datasets/SUSTech1K/su2024_nonmated_ids.json'}
+                 'SUSTech1K': 'datasets/SUSTech1K/su2024_nonmated_ids.json',
+                 # CCPG / CCGR-MINI: ours as well, same 21.5 % (50 x 22 of 100 and 50 x 86 of the 399 present test IDs)
+                 'CCPG': 'datasets/CCPG/su2024_nonmated_ids.json',
+                 'CCGR-MINI': 'datasets/CCGR-MINI/su2024_nonmated_ids.json'}
 
 
 def make_splits(probe_lbls, unknown_ratio, n_splits, seed):
