@@ -1,0 +1,131 @@
+# SwinGait-B32x4-OR-BankCS: SwinGait3D_Su2024_Gait3D_OpenRatio_picasso.yaml (SwinGait-B32x4-OR) with the centred and
+# scale-normalised memory bank of GaitBase_Su2024_Gait3D_OpenRatio_BankCS_picasso.yaml (GaitBase-B32x4-OR-BankCS).
+# On GaitBase, BankCS recovered OR's closed-set R1 (67.5) and gave the best ratio FNIR@5% (65.16, -2.29* vs noOSL), but
+# no gain at FNIR@1%; this run checks whether the effect carries over to a second backbone before more seeds.
+# Bank settings identical to GaitBase (momentum 0.2, bank from iteration 20000, centring + RMS scale). SwinGait has no
+# lr milestone (AdamW, cosine over 60k): at 20000 the lr is still 75 % of its peak (2.25e-4), so template staleness may
+# be higher than on GaitBase; bank_drift_rel is logged to check it. Pilot, seed 0; only the OpenRatioLoss bank keys,
+# save_name and this header differ from the SwinGait-B32x4-OR config.
+# SwinGait-3D + Triplet + CE + open-ratio loss (lambda = 0.5) on Gait3D, from scratch (60k, no fine-tuning): SwinGait-B32x4-OR.
+# Same as SwinGait3D_Su2024_Gait3D_OpenPair_v2a_picasso.yaml (SwinGait-B32x4-OP: AdamW 3e-4, cosine over 60k,
+# TripletNoRepeatSampler 32x4) with OpenPairLoss replaced by OpenRatioLoss with the settings of
+# SwinGait3D_Gait3D_noOSL_FT_OR_lumi.yaml. picasso, 8 GPUs (16 sequences per GPU, global batch 128),
+# evaluator batch_size 8, save_iter 5000.
+# Launch with a job script and picasso/run_experiments.sh (never sbatch --export).
+data_cfg:
+  dataset_name: Gait3D
+  dataset_root: DATASET_ROOT # set by picasso/run_experiments.sh
+  dataset_partition: ./datasets/Gait3D/Gait3D.json
+  num_workers: 4
+  remove_no_gallery: false # Remove probe if no gallery for it
+  test_dataset_name: Gait3D
+
+evaluator_cfg:
+  enable_float16: true
+  restore_ckpt_strict: true
+  restore_hint: 60000
+  save_name: SwinGait3D_Su2024_Gait3D_OpenRatio_BankCS
+  eval_func: evaluate_Gait3D
+  sampler:
+    batch_shuffle: false
+    batch_size: 8 # number of GPUs
+    sample_type: all_ordered # all indicates whole sequence used to test, while ordered means input sequence by its natural order; Other options:   fixed_unordered
+    frames_all_limit: 720 # limit the number of sampled frames to prevent out of memory
+  metric: euc # cos
+  transform:
+    - type: BaseSilTransform
+
+loss_cfg:
+  - loss_term_weight: 1.0
+    margin: 0.2
+    type: TripletLossSu # their triplet: anchor by anchor, for unbalanced batches
+    log_prefix: triplet
+  - loss_term_weight: 1.0
+    scale: 16
+    type: CrossEntropyLoss
+    log_prefix: softmax
+    log_accuracy: true
+  # open-ratio loss (log d1/d2 hinge, opengait/modeling/losses/open_ratio.py), lambda = 0.5, same settings as the
+  # Gait3D FT-OR and SUSTech1K OR runs
+  - loss_term_weight: 0.5
+    type: OpenRatioLoss
+    num_folds: 4
+    margin: 0.1 # relative (log-ratio)
+    reduction: nonzero
+    tail_frac: 0.25 # hardest 25 % of the intruders of each fold
+    nm_sequences: true # per-identity min over the template and its individual sequences in the batch
+    detach_second: false
+    memory_bank: true # one candidate template per training identity (EMA bank, constant) besides the in-batch ones
+    num_classes: 3000 # = SeparateBNNecks.class_num (Gait3D training identities)
+    bank_momentum: 0.2 # EMA over the visits of an identity (one visit every ~94 iterations at 32 ids/batch): mean age ~70 it
+    bank_start_iter: 20000 # as in GaitBase-B32x4-OR-BankCS (no lr milestone here: cosine lr is 75 % of its peak at 20k)
+    bank_center: true # subtract the batch mean (per part and channel): translation-invariant bank
+    bank_scale: true # divide by the batch RMS norm (one scalar): scale-free bank
+    log_prefix: open_set
+
+model_cfg:
+  model: Baseline3D
+  backbone_cfg:
+    type: SwinGaitSu
+    block_2d: BasicBlock
+    block_3d: BasicBlock
+    conv_3d: Conv3DSimple
+    channels: [64, 128, 256, 512]
+    in_channel: 1
+    layers: [1, 4, 4, 2]
+    strides: [1, 2, 2, 1]
+    maxpool: false
+    use_checkpoint: true # gradient checkpointing in the Swin layers (kept as in the OP run)
+  SeparateFCs:
+    in_channels: 512
+    out_channels: 512
+    parts_num: 15
+  SeparateBNNecks:
+    class_num: 3000
+    in_channels: 512
+    parts_num: 15
+  bin_num:
+    - 15
+  open_set_loss: true
+
+optimizer_cfg:
+  lr: 3.0e-4
+  solver: AdamW
+  weight_decay: 2.0e-2
+
+scheduler_cfg:
+  t_initial: 60000
+  scheduler: CosineLRScheduler
+
+trainer_cfg:
+  enable_float16: true # half_percesion float for memory reduction and speedup
+  fix_BN: false
+  with_test: false
+  log_iter: 100
+  restore_ckpt_strict: true
+  restore_hint: 0
+  save_iter: 5000 # resumable from the last checkpoint
+  save_name: SwinGait3D_Su2024_Gait3D_OpenRatio_BankCS
+  sync_BN: true
+  total_iter: 60000
+  sampler:
+    batch_shuffle: true
+    batch_size:
+      - 32 # TripletSampler, batch_size[0] indicates Number of Identity
+      - 4 #                 batch_size[1] indicates Samples sequqnce for each Identity
+    frames_num_max: 50 # max frames number for unfixed training
+    frames_num_min: 10 # min frames number for unfixed training
+    frames_num_per_batch: true
+    frames_skip_num: 0 # skip frames number for ordered training
+    sample_type: unfixed_ordered # fixed control input frames number, unordered for controlling order of input tensor; Other options: unfixed_ordered or all_ordered
+    type: TripletNoRepeatSampler
+  transform:
+    - type: Compose
+      trf_cfg:
+        - type: RandomPerspective
+          prob: 0.3
+        - type: BaseSilTransform
+        - type: RandomHorizontalFlip
+          prob: 0.3
+        - type: RandomRotate
+          prob: 0.3

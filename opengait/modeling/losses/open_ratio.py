@@ -61,6 +61,11 @@ with memory_bank also bank_active, bank_filled, nm_from_bank (intruders whose d_
 gen_from_bank (mated probes whose nearest other identity is a bank identity), bank_drift (staleness: distance between
 the stored template of each revisited identity and its mean embedding in the current batch, before the update) and
 bank_drift_rel (bank_drift / mean genuine distance d(x_m, g_y) of the step); nan while no identity has been revisited.
+Drift monitors (memory_bank only; logged, no effect on the loss), on the raw embeddings before centring/scaling, i.e. the
+space the evaluator sees: raw_mean_norm (norm of the batch mean, mean over parts; a growing value is the global
+translation of the uncentred Bank pilot), raw_rms (RMS of the per-part norms: global scale), raw_mu_rel
+(raw_mean_norm / raw_rms) and bank_age (mean number of forward calls since the stored template of each revisited
+identity of the batch was last updated: template staleness in iterations, ~T/2 + T*m/(1-m) with T the visit period).
 """
 import math
 
@@ -107,6 +112,8 @@ class OpenRatioLoss(BaseLoss):
         self.bank_center = bank_center
         self.bank_scale = bank_scale
         self.num_calls = 0
+        self.bank_last_call = None  # [num_classes] long: forward call of the last update of each template (-1: never)
+        self.last_age = float('nan')
         # Plain tensors (not buffers): the bank is not part of the state dict / checkpoints.
         self.bank = None  # [p, num_classes, c], float32
         self.bank_seen = None  # [num_classes] bool
@@ -129,6 +136,13 @@ class OpenRatioLoss(BaseLoss):
 
     def update_bank(self, embeddings, labels):
         self.last_drift = self.bank_drift(embeddings, labels)
+        ids = torch.unique(labels)
+        if self.bank_last_call is None or self.bank_last_call.device != labels.device:
+            self.bank_last_call = torch.full((self.num_classes,), -1, dtype=torch.long, device=labels.device)
+        last = self.bank_last_call[ids]
+        seen = last >= 0
+        self.last_age = float((self.num_calls - last[seen]).float().mean()) if bool(seen.any()) else float('nan')
+        self.bank_last_call[ids] = self.num_calls
         OpenPairLoss.update_bank(self, embeddings, labels)
 
     def with_bank(self, d_batch, labels_gallery, d_bank, own_label):
@@ -164,6 +178,11 @@ class OpenRatioLoss(BaseLoss):
         log = lambda x: torch.log(x + self.eps)
         if self.memory_bank and labels.max() >= self.num_classes:
             raise ValueError(f'label {int(labels.max())} >= num_classes {self.num_classes}')
+        if self.memory_bank:
+            with torch.no_grad():  # drift monitors on the raw embeddings (the space the evaluator sees)
+                raw = embeddings.detach().float()
+                raw_mean_norm = raw.mean(0).norm(dim=0).mean()
+                raw_rms = raw.pow(2).sum(1).mean().sqrt()
         if self.bank_center:
             # float32: the uncentred mean can be large; gradient flows through the mean (translation has no effect)
             embeddings = embeddings.float()
@@ -233,6 +252,10 @@ class OpenRatioLoss(BaseLoss):
             self.info.update({
                 'bank_drift': torch.tensor([self.last_drift], device=dev),
                 'bank_drift_rel': torch.tensor([self.last_drift / mean_gen], device=dev),
+                'bank_age': torch.tensor([self.last_age], device=dev),
+                'raw_mean_norm': raw_mean_norm.view(1),
+                'raw_rms': raw_rms.view(1),
+                'raw_mu_rel': (raw_mean_norm / (raw_rms + self.eps)).view(1),
                 'bank_active': torch.tensor([float(use_bank)], device=embeddings.device),
                 'bank_filled': self.bank_seen.float().mean().view(1),
                 'nm_from_bank': (torch.cat(nm_bank).mean().view(1) if nm_bank

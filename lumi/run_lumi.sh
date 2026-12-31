@@ -84,6 +84,13 @@ elif [ "$PHASE" = "train" ]; then
 import sys, yaml
 p, it = sys.argv[1], int(sys.argv[2]); c = yaml.safe_load(open(p))
 c['trainer_cfg'].update(restore_hint=it, optimizer_reset=False, scheduler_reset=False, restore_ckpt_strict=True)
+# OpenRatioLoss memory bank: not saved in checkpoints and its call counter restarts at 0, so shift bank_start_iter by
+# the restored iteration, and wait at least one visit period (num_classes / identities per batch) for the bank to refill
+for l in c.get('loss_cfg', []):
+    if l.get('memory_bank') and l.get('bank_start_iter', 0):
+        refill = -(-int(l['num_classes']) // int(c['trainer_cfg']['sampler']['batch_size'][0]))
+        l['bank_start_iter'] = max(int(l['bank_start_iter']) - it, refill)
+        print(f"OpenRatioLoss bank_start_iter -> {l['bank_start_iter']} (resume at {it}, refill {refill})")
 yaml.safe_dump(c, open(p, 'w'), sort_keys=False)
 PYEOF
         echo "Resuming from $LAST_CKPT (iteration $RESTORE)"

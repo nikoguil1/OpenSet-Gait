@@ -199,6 +199,7 @@ def center_tests(K):
     check(f'centred bank_drift ignores a global translation ({float(info["bank_drift"]):.2e})',
           abs(float(info['bank_drift'])) < 1e-6)
     scale_tests(K)
+    monitor_tests(K)
 
 
 def scale_tests(K):
@@ -245,6 +246,38 @@ def scale_tests(K):
     _, info = OpenRatioLoss.forward.__wrapped__(fn, embeddings=0.3 * e1 + 0.5, labels=l1)
     check(f'normalised bank_drift ignores a global rescaling and translation ({float(info["bank_drift"]):.2e})',
           abs(float(info['bank_drift'])) < 1e-6)
+
+
+def monitor_tests(K):
+    """Drift monitors: raw_mean_norm / raw_rms / raw_mu_rel track the raw (evaluator) space, bank_age the staleness."""
+    cfg = {'tail_frac': 0.25, 'nm_sequences': True}
+    emb, lab = batch(3.0, seed=11, perm=True)
+    infos = {}
+    for t in (0.0, 5.0):
+        fn = OpenRatioLoss(memory_bank=True, num_classes=K, bank_center=True, bank_scale=True, **cfg)
+        loss, info = OpenRatioLoss.forward.__wrapped__(fn, embeddings=emb + t, labels=lab)
+        infos[t] = (float(loss), {k: float(v) for k, v in info.items()})
+    i0, i5 = infos[0.0][1], infos[5.0][1]
+    mu_ref = float((emb + 5.0).mean(0).norm(dim=0).mean())
+    rms_ref = float((emb + 5.0).pow(2).sum(1).mean().sqrt())
+    check(f'raw monitors follow a translation of the raw space (raw_mean_norm {i0["raw_mean_norm"]:.2f} -> '
+          f'{i5["raw_mean_norm"]:.2f}) while the loss does not change',
+          close(i5['raw_mean_norm'], mu_ref) and close(i5['raw_rms'], rms_ref)
+          and close(i5['raw_mu_rel'], mu_ref / rms_ref, rtol=1e-4) and i5['raw_mean_norm'] > i0['raw_mean_norm'] + 1
+          and close(infos[0.0][0], infos[5.0][0]))
+    # bank_age: identities visited at calls 0 and 3 have age 3 at call 3; nan before any revisit
+    fn = OpenRatioLoss(memory_bank=True, num_classes=K, bank_center=True, bank_scale=True, **cfg)
+    e1, l1 = batch(1.0, seed=12)
+    ages = []
+    for step in range(4):
+        e, l = (e1, l1) if step in (0, 3) else batch(1.0, seed=20 + step)
+        if step not in (0, 3):
+            l = (l + 1 + step) % K  # other identities
+            l = torch.where(torch.isin(l, l1), (l + K // 2) % K, l)
+        _, info = OpenRatioLoss.forward.__wrapped__(fn, embeddings=e, labels=l)
+        ages.append(float(info['bank_age']))
+    check(f'bank_age = calls since the last update of the revisited templates ({ages})',
+          math.isnan(ages[0]) and abs(ages[3] - 3.0) < 1e-6)
 
 
 def close(a, b, rtol=1e-5):
