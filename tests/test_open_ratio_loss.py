@@ -159,6 +159,92 @@ def bank_tests():
     j = int(l1[0])
     check('momentum 0.2: bank = 0.2 old + 0.8 new', torch.allclose(
         fn.bank[:, j].double(), (0.2 * e1[l1 == j].mean(0) + 0.8 * e2[l1 == j].mean(0)).permute(1, 0), atol=1e-5))
+    center_tests(K)
+
+
+def center_tests(K):
+    """bank_center: translation of the whole cloud must not change the loss, neither within nor across steps."""
+    emb, lab = batch(3.0, perm=True)
+    cfg = {'tail_frac': 0.25, 'nm_sequences': True}
+    check('bank_center without bank = plain loss', close(float(loss_of(emb + 4.0, lab, bank_center=True, **cfg)[0]),
+                                                         float(loss_of(emb, lab, **cfg)[0])))
+    src, src_lab = batch(1.0, seed=3)
+    src_lab = (src_lab + 1) % K
+    emb, lab2 = batch(3.0, seed=5, perm=True)
+    vals = {}
+    for center in (False, True):
+        for t1, t2 in ((0.0, 0.0), (5.0, -3.0)):  # the cloud moves between the bank step and the next one
+            fn = OpenRatioLoss(memory_bank=True, num_classes=K, bank_center=center, **cfg)
+            OpenRatioLoss.forward.__wrapped__(fn, embeddings=src + t1, labels=src_lab)
+            OpenRatioLoss.forward.__wrapped__(fn, embeddings=src[:40] + t1, labels=lab2[:40])
+            vals[center, t1] = float(OpenRatioLoss.forward.__wrapped__(fn, embeddings=emb + t2, labels=lab2)[0])
+    check(f'uncentred bank is broken by a translation ({vals[False, 0.0]:.4f} vs {vals[False, 5.0]:.4f})',
+          not close(vals[False, 0.0], vals[False, 5.0], rtol=1e-3))
+    check(f'centred bank is translation invariant ({vals[True, 0.0]:.6f} vs {vals[True, 5.0]:.6f})',
+          close(vals[True, 0.0], vals[True, 5.0]))
+
+    fn = OpenRatioLoss(memory_bank=True, num_classes=K, bank_center=True, **cfg)
+    OpenRatioLoss.forward.__wrapped__(fn, embeddings=src, labels=src_lab)
+    e = (emb + 2.0).detach().clone().requires_grad_(True)
+    l, _ = OpenRatioLoss.forward.__wrapped__(fn, embeddings=e, labels=lab2)
+    l.sum().backward()
+    check('centred bank: finite gradient, zero along the global translation',
+          bool(torch.isfinite(e.grad).all()) and float(e.grad.abs().sum()) > 0
+          and float(e.grad.sum(0).abs().max()) < 1e-6 * float(e.grad.abs().sum()))
+
+    fn = OpenRatioLoss(memory_bank=True, num_classes=K, bank_center=True)
+    e1, l1 = batch(1.0, seed=8)
+    OpenRatioLoss.forward.__wrapped__(fn, embeddings=e1, labels=l1)
+    _, info = OpenRatioLoss.forward.__wrapped__(fn, embeddings=e1 + 0.5, labels=l1)
+    check(f'centred bank_drift ignores a global translation ({float(info["bank_drift"]):.2e})',
+          abs(float(info['bank_drift'])) < 1e-6)
+    scale_tests(K)
+
+
+def scale_tests(K):
+    """bank_scale: a global rescaling (and translation) of the cloud between steps must not change the loss."""
+    cfg = {'tail_frac': 0.25, 'nm_sequences': True}
+    try:
+        OpenRatioLoss(memory_bank=True, num_classes=K, bank_scale=True)
+        ok = False
+    except ValueError:
+        ok = True
+    check('bank_scale without bank_center is rejected', ok)
+    emb, lab = batch(3.0, perm=True)
+    check('bank_scale without bank = plain loss', close(
+        float(loss_of(3.7 * emb + 4.0, lab, bank_center=True, bank_scale=True, **cfg)[0]), float(loss_of(emb, lab, **cfg)[0])))
+    src, src_lab = batch(1.0, seed=3)
+    src_lab = (src_lab + 1) % K
+    emb, lab2 = batch(3.0, seed=5, perm=True)
+    vals = {}
+    for scale in (False, True):
+        for a, t in ((1.0, 0.0), (0.4, 2.0)):  # the cloud shrinks (and moves) between the bank step and the next one
+            fn = OpenRatioLoss(memory_bank=True, num_classes=K, bank_center=True, bank_scale=scale, **cfg)
+            OpenRatioLoss.forward.__wrapped__(fn, embeddings=src, labels=src_lab)
+            OpenRatioLoss.forward.__wrapped__(fn, embeddings=src[:40], labels=lab2[:40])
+            vals[scale, a] = float(OpenRatioLoss.forward.__wrapped__(fn, embeddings=a * emb + t, labels=lab2)[0])
+    check(f'centred-only bank is changed by a rescaling ({vals[False, 1.0]:.4f} vs {vals[False, 0.4]:.4f})',
+          not close(vals[False, 1.0], vals[False, 0.4], rtol=1e-3))
+    check(f'normalised bank is scale and translation invariant ({vals[True, 1.0]:.6f} vs {vals[True, 0.4]:.6f})',
+          close(vals[True, 1.0], vals[True, 0.4]))
+
+    fn = OpenRatioLoss(memory_bank=True, num_classes=K, bank_center=True, bank_scale=True, **cfg)
+    OpenRatioLoss.forward.__wrapped__(fn, embeddings=src, labels=src_lab)
+    e = (2.5 * emb + 1.0).detach().clone().requires_grad_(True)
+    l, _ = OpenRatioLoss.forward.__wrapped__(fn, embeddings=e, labels=lab2)
+    l.sum().backward()
+    g, xc = e.grad, (e - e.mean(0, keepdim=True)).detach()
+    tot = float(g.abs().sum())
+    check('normalised bank: finite gradient, zero along translation and along global scale',
+          bool(torch.isfinite(g).all()) and tot > 0 and float(g.sum(0).abs().max()) < 1e-6 * tot
+          and abs(float((g * xc).sum())) < 1e-6 * float((g.abs() * xc.abs()).sum()))
+
+    fn = OpenRatioLoss(memory_bank=True, num_classes=K, bank_center=True, bank_scale=True)
+    e1, l1 = batch(1.0, seed=8)
+    OpenRatioLoss.forward.__wrapped__(fn, embeddings=e1, labels=l1)
+    _, info = OpenRatioLoss.forward.__wrapped__(fn, embeddings=0.3 * e1 + 0.5, labels=l1)
+    check(f'normalised bank_drift ignores a global rescaling and translation ({float(info["bank_drift"]):.2e})',
+          abs(float(info['bank_drift'])) < 1e-6)
 
 
 def close(a, b, rtol=1e-5):

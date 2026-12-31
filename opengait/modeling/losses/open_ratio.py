@@ -43,6 +43,19 @@ Options (same meaning as OpenPairLoss):
     distances and an absolute margin). Staleness at high lr remains: the bank is filled from the first iteration but
     used only from bank_start_iter on (forward calls counted by the loss, reset on restart; set it after the first lr
     milestone). The bank is not saved in checkpoints. Labels must be class indices in [0, num_classes).
+  - bank_center: subtract the batch mean embedding (per part and channel) at the start of forward. In-batch distances
+    are translation invariant, so without bank the loss is unchanged; with bank the templates are stored and compared
+    in batch-centred coordinates. Needed because the embeddings fed to this loss (embed_1, before the BNNeck) can
+    translate freely: the triplet loss is translation invariant and the BNNeck removes the mean before the CE. Without
+    centring the global mean moved ~12 per 5000 iterations (GaitBase Gait3D, uncentred pilot; centred templates moved
+    0.46, genuine distance 0.70), so bank_drift_rel was 4-6 and the bank loss was satisfied by moving the whole cloud
+    away from the stale templates (|mean| 5 -> 36 by 60k, overflowing the fp16 evaluator).
+  - bank_scale (needs bank_center): also divide the centred embeddings by one scalar, the batch RMS of the per-part
+    norms sqrt(mean_{i,p} ||x_i^p||^2). One scalar for all parts, so the in-batch log-ratios are unchanged and without
+    bank the loss is the same; with bank the templates are stored and compared in normalised coordinates, so neither a
+    translation nor a global rescaling of the cloud changes the loss. Needed because with centring only the space
+    shrank once the bank was active (mean pairwise distance 1.77 -> 0.47 from 20k to 60k vs 1.69 -> 1.41 without
+    bank): current embeddings smaller than the (older, larger) bank templates make every bank candidate look far.
 Logs s_gen, s_nm (means before the tail selection), active_frac and misranked_frac (mated probes with s_gen > 0);
 with memory_bank also bank_active, bank_filled, nm_from_bank (intruders whose d_(1) is a bank identity) and
 gen_from_bank (mated probes whose nearest other identity is a bank identity), bank_drift (staleness: distance between
@@ -68,12 +81,14 @@ def two_smallest(d):
 class OpenRatioLoss(BaseLoss):
     def __init__(self, num_folds=4, margin=0.1, reduction='nonzero', tail_frac=None, nm_sequences=False,
                  detach_second=False, eps=1e-6, memory_bank=False, num_classes=None, bank_momentum=0.5,
-                 bank_start_iter=0, loss_term_weight=1.0):
+                 bank_start_iter=0, bank_center=False, bank_scale=False, loss_term_weight=1.0):
         super(OpenRatioLoss, self).__init__(loss_term_weight)
         if memory_bank and not num_classes:
             raise ValueError('memory_bank needs num_classes (number of training identities)')
         if not 0 <= bank_momentum < 1:
             raise ValueError(f'bank_momentum must be in [0, 1), got {bank_momentum}')
+        if bank_scale and not bank_center:
+            raise ValueError('bank_scale needs bank_center')
         if reduction not in ('nonzero', 'mean'):
             raise ValueError(f"reduction must be 'nonzero' or 'mean', got {reduction!r}")
         if tail_frac is not None and not 0 < tail_frac <= 1:
@@ -89,6 +104,8 @@ class OpenRatioLoss(BaseLoss):
         self.num_classes = num_classes
         self.bank_momentum = bank_momentum
         self.bank_start_iter = bank_start_iter
+        self.bank_center = bank_center
+        self.bank_scale = bank_scale
         self.num_calls = 0
         # Plain tensors (not buffers): the bank is not part of the state dict / checkpoints.
         self.bank = None  # [p, num_classes, c], float32
@@ -147,6 +164,14 @@ class OpenRatioLoss(BaseLoss):
         log = lambda x: torch.log(x + self.eps)
         if self.memory_bank and labels.max() >= self.num_classes:
             raise ValueError(f'label {int(labels.max())} >= num_classes {self.num_classes}')
+        if self.bank_center:
+            # float32: the uncentred mean can be large; gradient flows through the mean (translation has no effect)
+            embeddings = embeddings.float()
+            embeddings = embeddings - embeddings.mean(0, keepdim=True)
+        if self.bank_scale:
+            # one scalar (RMS of the per-part norms [n, c, p] -> over n and p): log-ratios unchanged, bank scale-free
+            rms = embeddings.pow(2).sum(1).mean().sqrt()
+            embeddings = embeddings / (rms + self.eps)
         use_bank = self.memory_bank and self.num_calls >= self.bank_start_iter and self.bank is not None \
             and bool(self.bank_seen.any())
         self.num_calls += 1
