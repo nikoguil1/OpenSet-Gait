@@ -14,6 +14,7 @@ References: Grother et al., FRVT 1:N (DIR/FPIR/FNIR); Dhamija et al., NeurIPS 20
 (OSCR); Su et al., "Open-Set Biometrics: Beyond Good Closed-Set Models", ECCV 2024.
 """
 import json
+import multiprocessing as mp
 import os
 import pickle
 
@@ -34,6 +35,8 @@ DEFAULT_CFG = {
     'dir_ranks': [1],  # DIR/FNIR@FPIR also at rank R > 1 (keys *_r{R})
     'threshold_rule': 'strict',  # 'su2024': threshold at the k-th highest non-mated score, as in Su et al.'s code
     'output_dir': 'roc_data',
+    # splits evaluated in parallel by forked CPU processes (identical results; env OPENSET_JOBS sets the default)
+    'n_jobs': int(os.environ.get('OPENSET_JOBS', 1)),
 }
 
 # Su et al., ECCV 2024 (followed by LocalScore, arXiv 2602.01012): 21.5% of the test
@@ -63,7 +66,11 @@ SU2024_SPLITS = {'Gait3D': 'datasets/Gait3D/su2024_nonmated_ids.json',
                  'SUSTech1K': 'datasets/SUSTech1K/su2024_nonmated_ids.json',
                  # CCPG / CCGR-MINI: ours as well, same 21.5 % (50 x 22 of 100 and 50 x 86 of the 399 present test IDs)
                  'CCPG': 'datasets/CCPG/su2024_nonmated_ids.json',
-                 'CCGR-MINI': 'datasets/CCGR-MINI/su2024_nonmated_ids.json'}
+                 'CCGR-MINI': 'datasets/CCGR-MINI/su2024_nonmated_ids.json',
+                 # OU-MVLP: ours, same 21.5 % (50 x 1101 of the 5122 test IDs with both probe and gallery)
+                 'OUMVLP': 'datasets/OUMVLP/su2024_nonmated_ids.json',
+                 # CASIA-B: ours, same 21.5 % (50 x 11 of the 50 test IDs 075-124)
+                 'CASIA-B': 'datasets/CASIA-B/su2024_nonmated_ids.json'}
 
 
 def make_splits(probe_lbls, unknown_ratio, n_splits, seed):
@@ -222,6 +229,29 @@ def localscore_dist(sim_t, t_lbls, sim_m, m_lbls, k=1):
     return dist
 
 
+_SPLIT_JOB = None
+
+
+def _run_split_job(i):
+    return _SPLIT_JOB[0](_SPLIT_JOB[1][i])
+
+
+def _map_splits(fn, splits, n_jobs=1):
+    """[fn(u) for u in splits], optionally in forked worker processes (CPU only: fn must not use CUDA).
+
+    The closure is handed to the workers through fork (module global), so dist matrices are not pickled.
+    """
+    global _SPLIT_JOB
+    if n_jobs <= 1 or len(splits) < 2:
+        return [fn(u) for u in splits]
+    _SPLIT_JOB = (fn, splits)
+    try:
+        with mp.get_context('fork').Pool(min(n_jobs, len(splits))) as pool:
+            return pool.map(_run_split_job, range(len(splits)), chunksize=1)
+    finally:
+        _SPLIT_JOB = None
+
+
 def run_protocol(dist, probe_lbls, gallery_lbls, cfg=None):
     """Evaluate every unknown ratio (and the legacy split) on a precomputed distance matrix.
 
@@ -242,8 +272,9 @@ def run_protocol(dist, probe_lbls, gallery_lbls, cfg=None):
 
     out = {}
     for name, splits in protocols.items():
-        res = [split_metrics(dist(u) if callable(dist) else dist, probe_lbls, gallery_lbls, u,
-                             cfg['fpir'], cfg['far'], cfg['dir_ranks'], cfg['threshold_rule']) for u in splits]
+        one = lambda u: split_metrics(dist(u) if callable(dist) else dist, probe_lbls, gallery_lbls, u,
+                                      cfg['fpir'], cfg['far'], cfg['dir_ranks'], cfg['threshold_rule'])
+        res = _map_splits(one, splits, cfg.get('n_jobs', 1))
         metrics = [r[0] for r in res]
         summary = aggregate(metrics)
         out[name] = {'unknown_ids': splits, 'metrics': metrics,

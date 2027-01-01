@@ -383,6 +383,92 @@ def evaluate_segmentation(data, dataset):
     get_msg_mgr().log_info('mIOU: %.3f' % (miou.mean()))
     return {"scalar/test_accuracy/mIOU": miou}
 
+def evaluate_OUMVLP(data, dataset, metric='euc', save_name=None, openset_cfg=None):
+    """OU-MVLP: official closed-set Rank-1 + open-set protocol (openset.SU2024_CFG, as SUSTech1K / Gait3D).
+
+    Closed set: single_view_gallery_evaluation unchanged (probe seq '00' vs gallery seq '01', per view pair).
+    Open set: one mean template per subject over all its '01' sequences (every view); probes are every '00'
+    sequence (every view) of the subjects that have a template; the 50 fixed sets of 21.5 % non-mated subjects
+    (openset.SU2024_SPLITS['OUMVLP']) are drawn from the test subjects with both probe and gallery sequences.
+    Test subjects with probes but no gallery (23 in the released data) are left out of the open set, as they
+    would be non-mated in every split. Result key su2024 (same pkl layout as Gait3D, usable by score_norm.py).
+    """
+    msg_mgr = get_msg_mgr()
+    results = evaluate_indoor_dataset(data, dataset, metric)  # official closed-set Rank-1
+
+    os_cfg = {**openset.DEFAULT_CFG, 'su2024_similarity': ['euc'], **(openset_cfg or {})}
+    features = np.asarray(data['embeddings'], np.float32)
+    labels, types = np.asarray(data['labels']), np.asarray(data['types'])
+    gallery_mask = types == '01'
+    probe_mask = (types == '00') & np.isin(labels, labels[gallery_mask])
+    msg_mgr.log_info(f'===Open-set (OUMVLP)=== gallery 01: {gallery_mask.sum()} sequences, '
+                     f'{len(np.unique(labels[gallery_mask]))} subjects; probes 00: {probe_mask.sum()} sequences, '
+                     f'{len(np.unique(labels[probe_mask]))} subjects ({((types == "00") & ~probe_mask).sum()} probes '
+                     f'without gallery left out)')
+    su_sets = openset.load_su2024_splits(dataset, os_cfg['su2024_splits'])
+    msg_mgr.log_info('su2024 non-mated sets: ' + (f'{len(su_sets)} fixed' if su_sets is not None else 'random'))
+    dist_fn = lambda x, y, m: cuda_dist(np.asarray(x, np.float32), np.asarray(y, np.float32), m).cpu().numpy()
+    os_results = {}
+    for sim in os_cfg['su2024_similarity']:
+        os_results.update(openset.run_su2024(features[probe_mask], features[gallery_mask], labels[probe_mask],
+                                             labels[gallery_mask], dist_fn, similarity=sim, localscore_k=0,
+                                             cfg={'unknown_sets': su_sets}))
+    for line in openset.format_summary(os_results):
+        msg_mgr.log_info(line)
+    results.update(openset.to_scalars(os_results))
+    path = openset.save_results(os_results, dataset, save_name or 'model', os_cfg['output_dir'], metric=metric,
+                                probe_features=features[probe_mask], gallery_features=features[gallery_mask],
+                                probe_lbls=labels[probe_mask], gallery_lbls=labels[gallery_mask],
+                                probe_views=np.asarray(data['views'])[probe_mask])
+    msg_mgr.log_info(f'Open-set results saved to {os.path.abspath(path)}')
+    return results
+
+
+# CASIA-B open-set probe conditions (same probe lists as single_view_gallery_evaluation), gallery nm-01..04
+CASIAB_PROBES = {'NM': ['nm-05', 'nm-06'], 'BG': ['bg-01', 'bg-02'], 'CL': ['cl-01', 'cl-02'],
+                 'All': ['nm-05', 'nm-06', 'bg-01', 'bg-02', 'cl-01', 'cl-02']}
+CASIAB_GALLERY = ['nm-01', 'nm-02', 'nm-03', 'nm-04']
+
+
+def evaluate_CASIAB(data, dataset, metric='euc', save_name=None, openset_cfg=None):
+    """CASIA-B: official closed-set Rank-1 per condition + open-set protocol (openset.SU2024_CFG, as SUSTech1K).
+
+    Closed set: single_view_gallery_evaluation unchanged (gallery nm-01..04, probes nm-05/06, bg-01/02, cl-01/02,
+    per view pair, identical views excluded). Open set: one mean template per subject over all its nm-01..04
+    sequences (every view); the same 50 fixed sets of 21.5 % non-mated subjects (openset.SU2024_SPLITS['CASIA-B'])
+    are removed from the gallery for every condition; the probes of each condition (every view) are scored
+    separately, plus 'All' (every probe, shared threshold). Result keys su2024_<condition>.
+    """
+    msg_mgr = get_msg_mgr()
+    results = evaluate_indoor_dataset(data, dataset, metric)  # official closed-set Rank-1
+
+    os_cfg = {**openset.DEFAULT_CFG, 'su2024_similarity': ['euc'], **(openset_cfg or {})}
+    features = np.asarray(data['embeddings'], np.float32)
+    labels, types = np.asarray(data['labels']), np.asarray(data['types'])
+    gallery_mask = np.isin(types, CASIAB_GALLERY)
+    su_sets = openset.load_su2024_splits(dataset, os_cfg['su2024_splits'])
+    msg_mgr.log_info(f'===Open-set (CASIA-B)=== gallery nm-01..04: {gallery_mask.sum()} sequences, '
+                     f'{len(np.unique(labels[gallery_mask]))} subjects; non-mated sets: '
+                     + (f'{len(su_sets)} fixed' if su_sets is not None else 'random'))
+    dist_fn = lambda x, y, m: cuda_dist(np.asarray(x, np.float32), np.asarray(y, np.float32), m).cpu().numpy()
+    os_results = {}
+    for cond, probe_types in CASIAB_PROBES.items():
+        probe_mask = np.isin(types, probe_types)
+        for sim in os_cfg['su2024_similarity']:
+            res = openset.run_su2024(features[probe_mask], features[gallery_mask], labels[probe_mask],
+                                     labels[gallery_mask], dist_fn, similarity=sim, localscore_k=0,
+                                     cfg={'unknown_sets': su_sets})
+            os_results.update({f'{name}_{cond}': r for name, r in res.items()})
+        msg_mgr.log_info(f'{cond}: {probe_mask.sum()} probes, {len(np.unique(labels[probe_mask]))} subjects')
+    for line in openset.format_summary(os_results):
+        msg_mgr.log_info(line)
+    results.update(openset.to_scalars(os_results))
+    path = openset.save_results(os_results, dataset, save_name or 'model', os_cfg['output_dir'], metric=metric,
+                                features=features, labels=labels, types=types, views=np.asarray(data['views']))
+    msg_mgr.log_info(f'Open-set results saved to {os.path.abspath(path)}')
+    return results
+
+
 def evaluate_Gait3D(data, dataset, metric='euc', save_name=None, openset_cfg=None):
     msg_mgr = get_msg_mgr()
 

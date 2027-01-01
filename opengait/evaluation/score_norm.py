@@ -2,7 +2,8 @@
 
 Re-scores a stored open-set pkl (roc_data/<dataset>_<save_name>_openset.pkl, written by the evaluators)
 with the same per-subject mean templates, Euclidean distance, fixed non-mated splits and metrics as
-run_su2024 (evaluate_Gait3D / evaluate_GREW / evaluate_CCGR_MINI) or evaluate_SUSTech1K / evaluate_CCPG (per condition),
+run_su2024 (evaluate_Gait3D / evaluate_GREW / evaluate_CCGR_MINI / evaluate_OUMVLP) or evaluate_SUSTech1K / evaluate_CCPG /
+evaluate_CASIAB (per condition),
 replacing the score
 by a normalised one. The statistics of each probe use ONLY the templates still enrolled in the split
 (the removed non-mated templates are excluded), so nothing outside the deployable gallery is used.
@@ -23,10 +24,11 @@ Methods:
 
 Usage (from the repo root, venv active):
   python opengait/evaluation/score_norm.py <dataset> <save_name> <methods,comma> <out.pkl> [conditions,comma]
-  conditions only for SUSTech1K (keys of SUSTECH1K_PROBES, e.g. Overall,OverallNoNight,Night) and CCPG
+  conditions only for SUSTech1K (keys of SUSTECH1K_PROBES, e.g. Overall,OverallNoNight,Night), CASIA-B
+  (keys of CASIAB_PROBES, default All,NM,BG,CL; shared nm-01..04 gallery) and CCPG
   (All + keys of CCPG_CONDITIONS, default All,CL,UP,DN,BG; each condition has its own gallery,
   All pools the four with one shared threshold).
-Output: pickle {method: [per-split metric dicts]} ({(condition, method): ...} for SUSTech1K and CCPG).
+Output: pickle {method: [per-split metric dicts]} ({(condition, method): ...} for SUSTech1K, CASIA-B and CCPG).
 """
 import os
 import sys
@@ -97,6 +99,18 @@ def main(dataset, save_name, methods, out, conditions=None, roc_dir='roc_data'):
             pm = np.any([np.char.find(T, k) >= 0 for k in inc], axis=0) & ~g
             if exc:
                 pm &= ~np.any([np.char.find(T, k) >= 0 for k in exc], axis=0)
+            for meth, v in rescore(euc(F[pm], tm), L[pm], tl, U, methods).items():
+                res[(cond, meth)] = v
+            print(dataset, save_name, cond, 'done', flush=True)
+    elif dataset == 'CASIA-B':
+        from evaluation.evaluator import CASIAB_PROBES, CASIAB_GALLERY
+        F, L, T = P['features'], np.asarray(P['labels']).astype(str), np.asarray(P['types']).astype(str)
+        U = P['results']['su2024_All']['unknown_ids']
+        g = np.isin(T, CASIAB_GALLERY)
+        tm, tl = openset.subject_templates(F[g], L[g], normalize=False)
+        tl = np.asarray(tl).astype(str)
+        for cond in conditions or ['All'] + [c for c in CASIAB_PROBES if c != 'All']:
+            pm = np.isin(T, CASIAB_PROBES[cond])
             for meth, v in rescore(euc(F[pm], tm), L[pm], tl, U, methods).items():
                 res[(cond, meth)] = v
             print(dataset, save_name, cond, 'done', flush=True)
