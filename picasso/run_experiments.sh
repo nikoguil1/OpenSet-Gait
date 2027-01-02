@@ -112,6 +112,14 @@ cfg['trainer_cfg']['restore_hint'] = it
 cfg['trainer_cfg']['optimizer_reset'] = False
 cfg['trainer_cfg']['scheduler_reset'] = False
 cfg['trainer_cfg']['restore_ckpt_strict'] = True
+# OpenRatioLoss memory bank: it is not checkpointed and its call counter restarts at 0, so bank_start_iter (counted in
+# loss calls) is shifted by the restored iteration, and at least one refill pass (num_classes / ids per batch) is kept
+# so that every template is written again before the bank is used.
+for l in cfg.get('loss_cfg', []):
+    if l.get('memory_bank') and l.get('bank_start_iter', 0):
+        refill = -(-int(l['num_classes']) // int(cfg['trainer_cfg']['sampler']['batch_size'][0]))
+        l['bank_start_iter'] = max(int(l['bank_start_iter']) - it, refill)
+        print(f"OpenRatioLoss bank_start_iter -> {l['bank_start_iter']} (resume at {it}, refill {refill})")
 yaml.safe_dump(cfg, open(path, 'w'), sort_keys=False)
 PYEOF
         echo "Resuming from $LAST_CKPT (iteration $RESTORE)"

@@ -1,0 +1,129 @@
+# SwinGait2s-B32x4-OR-BankCS on GREW, picasso 8 x B200: relaunch of the LUMI run (job 24823569), which collapsed at
+# ~13.2k-13.7k iterations, BEFORE the bank was active (softmax accuracy 0.86 -> 0, softmax loss ~12, triplet_mean_dist
+# 4.3 -> 0.25; non-deterministic MIOpen kernels on MI250X). Same cluster, GPU type and cudnn.deterministic (True) as
+# SwinGait2s-B32x4-OR (SwinGait3D_B1442_C2_GREW_OpenRatio_picasso.yaml, 3 stable seeds), which this config copies:
+# stage 2 of OpenGait's recipe (init from DeepGaitV2_B1441_C2_P3D-180000.pt, strict false, optimizer reset, 200k
+# iterations, AdamW 3e-4 constant, TripletSampler 32x4, 30 fixed frames, TripletLoss + CE + OpenRatio lambda 0.5).
+# Only differences: the centred and scale-normalised memory bank of GaitBase-B32x4-OR-BankCS (one template per training
+# identity, momentum 0.2, from the 20000th iteration; mean template age ~470 iterations, see the LUMI config), save_name
+# and this header. Drift monitors are checked during training by misc/check_bank_drift.py (job script); on a resume
+# picasso/run_experiments.sh shifts bank_start_iter by the restored iteration (the bank is not saved in checkpoints).
+# Launch with a job script (--constraint=b200) and picasso/run_experiments.sh (never sbatch --export).
+data_cfg:
+  dataset_name: GREW
+  dataset_root: DATASET_ROOT # set by picasso/run_experiments.sh
+  dataset_partition: ./datasets/GREW/GREW_local_test.json
+  num_workers: 4
+  remove_no_gallery: false # Remove probe if no gallery for it
+  test_dataset_name: GREW
+
+evaluator_cfg:
+  enable_float16: true
+  restore_ckpt_strict: true
+  restore_hint: 200000
+  save_name: SwinGait3D_B1442_C2_GREW_OpenRatio_BankCS
+  sampler:
+    batch_shuffle: false
+    batch_size: 8 # number of GPUs
+    sample_type: all_ordered # all indicates whole sequence used to test, while ordered means input sequence by its natural order; Other options:   fixed_unordered
+    frames_all_limit: 720 # limit the number of sampled frames to prevent out of memory
+  eval_func: evaluate_GREW
+  metric: euc # cos
+  transform:
+    - type: BaseSilCuttingTransform
+
+loss_cfg:
+  - loss_term_weight: 1.0
+    margin: 0.2
+    type: TripletLoss
+    log_prefix: triplet
+  - loss_term_weight: 1.0
+    scale: 16
+    type: CrossEntropyLoss
+    log_prefix: softmax
+    log_accuracy: true
+  # open-ratio loss (log d1/d2 hinge, opengait/modeling/losses/open_ratio.py), lambda = 0.5, same settings as the
+  # Gait3D OR runs (GaitBase/SwinGait-B32x4-OR)
+  - loss_term_weight: 0.5
+    type: OpenRatioLoss
+    num_folds: 4
+    margin: 0.1 # relative (log-ratio)
+    reduction: nonzero
+    tail_frac: 0.25 # hardest 25 % of the intruders of each fold
+    nm_sequences: true # per-identity min over the template and its individual sequences in the batch
+    detach_second: false
+    memory_bank: true # one candidate template per training identity (EMA bank, constant) besides the in-batch ones
+    num_classes: 20000 # = SeparateBNNecks.class_num (GREW training identities)
+    bank_momentum: 0.2 # as Gait3D; one visit every ~625 iterations at 32 ids/batch: mean template age ~470 it
+    bank_start_iter: 20000 # 20000th iteration of stage 2 (shifted automatically on a resume by picasso/run_experiments.sh)
+    bank_center: true # subtract the batch mean (per part and channel): translation-invariant bank
+    bank_scale: true # divide by the batch RMS norm (one scalar): scale-free bank
+    log_prefix: open_set
+
+model_cfg:
+  model: SwinGait
+  open_set_loss: true # adds the 'open_set' training feature (triplet embeddings)
+  use_checkpoint: true # gradient checkpointing: 16 seqs/GPU fit in an A100-40GB (~15 GB)
+  Backbone:
+    mode: p3d
+    in_channels: 1
+    layers:
+      - 1
+      - 4
+      - 4
+      - 2
+    channels:
+      - 64
+      - 128
+  bin_num: 
+    - 15
+  SeparateBNNecks:
+    in_channels: 256
+    class_num: 20000
+    parts_num: 16
+
+optimizer_cfg:
+  lr: 0.0003
+  solver: AdamW
+  weight_decay: 0.02
+
+scheduler_cfg:
+  gamma: 0.1
+  milestones: # Learning Rate Reduction at each milestones
+    - 100000000
+  scheduler: MultiStepLR
+
+trainer_cfg:
+  enable_float16: true # half_percesion float for memory reduction and speedup
+  fix_BN: false
+  log_iter: 100
+  with_test: false
+  optimizer_reset: True
+  restore_ckpt_strict: false
+  restore_hint: ./output/GREW/DeepGaitV2/DeepGaitV2_B1441_C2_P3D/checkpoints/DeepGaitV2_B1441_C2_P3D-180000.pt
+  save_iter: 10000
+  save_name: SwinGait3D_B1442_C2_GREW_OpenRatio_BankCS
+  sync_BN: true
+  T_max_iter: 150000
+  total_iter: 200000
+  sampler:
+    batch_shuffle: true
+    batch_size:
+      - 32 # TripletSampler, batch_size[0] indicates Number of Identity
+      - 4 #                 batch_size[1] indicates Samples sequqnce for each Identity
+    frames_num_fixed: 30 # fixed frames number for training
+    frames_skip_num: 4
+    sample_type: fixed_ordered # fixed control input frames number, unordered for controlling order of input tensor; Other options: unfixed_ordered or all_ordered
+    type: TripletSampler
+  transform:
+    - type: Compose
+      trf_cfg:
+        - type: RandomPerspective
+          prob: 0.2
+        - type: BaseSilCuttingTransform
+        - type: RandomHorizontalFlip
+          prob: 0.2
+        - type: RandomRotate
+          prob: 0.2
+
+
